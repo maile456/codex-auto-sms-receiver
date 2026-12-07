@@ -466,12 +466,159 @@ def create_app(
             timer.start()
         return delay
 
+    _index_cache_lock = threading.RLock()
+    _index_cache: dict[str, Any] = {"sig": None, "html": "", "etag": "", "gz": b""}
+
+    _overview_cache_lock = threading.RLock()
+    _overview_cache: dict[str, Any] = {
+        "key": None,
+        "payload": None,
+        "body": "",
+        "etag": "",
+        "counts": None,
+    }
+
+    def _path_sig(path: Path) -> tuple[int, int]:
+        try:
+            st = path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return (0, 0)
+
+    def _get_overview_snapshot() -> tuple[dict[str, Any], str, str, dict[str, int]]:
+        jobs = codex_manager.list_jobs()
+        availability = codex_manager.availability()
+        runtime_cfg = codex_manager.runtime_config()
+        pipeline_ov = _pipeline_overview()
+        cooldowns = _cooldown_snapshot()
+
+        jobs_sig = tuple(
+            (
+                str(j.get("id") or ""),
+                str(j.get("status") or ""),
+                str(j.get("stage") or ""),
+                str(j.get("updated_at") or ""),
+                int(j.get("attempt") or 0),
+                str(j.get("message") or ""),
+            )
+            for j in jobs
+        )
+        pipe_sig = (
+            (
+                pipeline_ov.get("id"),
+                pipeline_ov.get("status"),
+                pipeline_ov.get("completed"),
+                pipeline_ov.get("total"),
+                pipeline_ov.get("updated_at"),
+                pipeline_ov.get("concurrency"),
+            )
+            if isinstance(pipeline_ov, dict)
+            else None
+        )
+        cred_dir = settings.data_dir / "codex_accounts"
+        cred_count = 0
+        try:
+            if cred_dir.is_dir():
+                cred_count = sum(1 for _ in cred_dir.iterdir())
+        except OSError:
+            pass
+        cache_key = (
+            _path_sig(settings.data_dir / "mailboxes.json"),
+            _path_sig(cred_dir),
+            cred_count,
+            _path_sig(settings.data_dir / "codex_quota.json"),
+            _path_sig(settings.project_root / ".env"),
+            bool(settings.browser_executable),
+            str(settings.browser_executable or ""),
+            tuple(sorted(availability.items())) if isinstance(availability, dict) else str(availability),
+            tuple(sorted(runtime_cfg.items())) if isinstance(runtime_cfg, dict) else str(runtime_cfg),
+            jobs_sig,
+            pipe_sig,
+            tuple(sorted((aid, sec // 15) for aid, sec in cooldowns.items())),
+        )
+
+        with _overview_cache_lock:
+            if _overview_cache["key"] == cache_key and _overview_cache["payload"] is not None:
+                return (
+                    _overview_cache["payload"],
+                    _overview_cache["body"],
+                    _overview_cache["etag"],
+                    _overview_cache["counts"],
+                )
+
+            accounts = _account_rows(jobs)
+            payload = {
+                "ok": True,
+                "browser_available": bool(settings.browser_executable),
+                "browser_executable": str(settings.browser_executable or ""),
+                "accounts": accounts,
+                "codex": availability,
+                "runtime_config": runtime_cfg,
+                "codex_jobs": [
+                    safe for job in jobs if (safe := _safe_recent_task(job)) is not None
+                ],
+                "pipeline": pipeline_ov,
+                "cooldown_retries": cooldowns,
+            }
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            etag = f'W/"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]}"'
+            total = len(accounts)
+            verified = sum(1 for a in accounts if a.get("phone_verified"))
+            failed = sum(
+                1
+                for a in accounts
+                if str(a.get("codex_status") or "").lower() in {"failed", "stopped", "deactivated"}
+            )
+            active = sum(
+                1
+                for a in accounts
+                if str(a.get("codex_status") or "").lower() in {"queued", "running", "retry_wait", "stopping"}
+            )
+            success = sum(
+                1
+                for a in accounts
+                if a.get("has_credential") or str(a.get("codex_status") or "").lower() == "success"
+            )
+            counts = {
+                "total": total,
+                "phone_verified": verified,
+                "phone_unverified": total - verified,
+                "failed": failed,
+                "active": active,
+                "success": success,
+            }
+            _overview_cache["key"] = cache_key
+            _overview_cache["payload"] = payload
+            _overview_cache["body"] = body
+            _overview_cache["etag"] = etag
+            _overview_cache["counts"] = counts
+            return payload, body, etag, counts
+
     @app.get("/")
     def index():
-        html = render_template("index.html")
-        etag = f'W/"{hashlib.sha256(html.encode("utf-8")).hexdigest()[:16]}"'
+        tpl_path = Path(settings.project_root) / "templates" / "index.html"
+        sig = _path_sig(tpl_path)
+        with _index_cache_lock:
+            if _index_cache["sig"] != sig or not _index_cache["html"]:
+                html = render_template("index.html")
+                raw_bytes = html.encode("utf-8")
+                _index_cache["sig"] = sig
+                _index_cache["html"] = html
+                _index_cache["etag"] = f'W/"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+                _index_cache["gz"] = gzip.compress(raw_bytes, compresslevel=5)
+            etag = _index_cache["etag"]
+            html = _index_cache["html"]
+            gz_bytes = _index_cache["gz"]
+
         if request.headers.get("If-None-Match") == etag:
             resp = app.make_response(("", 304))
+            resp.headers["ETag"] = etag
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+        if "gzip" in (request.headers.get("Accept-Encoding") or "").lower() and gz_bytes:
+            resp = app.response_class(gz_bytes, status=200, mimetype="text/html; charset=utf-8")
+            resp.headers["Content-Encoding"] = "gzip"
+            resp.headers["Vary"] = "Accept-Encoding"
             resp.headers["ETag"] = etag
             resp.headers["Cache-Control"] = "no-cache"
             return resp
@@ -482,22 +629,7 @@ def create_app(
 
     @app.get("/api/overview")
     def overview():
-        jobs = codex_manager.list_jobs()
-        payload = {
-            "ok": True,
-            "browser_available": bool(settings.browser_executable),
-            "browser_executable": str(settings.browser_executable or ""),
-            "accounts": _account_rows(jobs),
-            "codex": codex_manager.availability(),
-            "runtime_config": codex_manager.runtime_config(),
-            "codex_jobs": [
-                safe for job in jobs if (safe := _safe_recent_task(job)) is not None
-            ],
-            "pipeline": _pipeline_overview(),
-            "cooldown_retries": _cooldown_snapshot(),
-        }
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        etag = f'W/"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]}"'
+        _payload, body, etag, _counts = _get_overview_snapshot()
         if request.headers.get("If-None-Match") == etag:
             resp = app.make_response(("", 304))
             resp.headers["ETag"] = etag
@@ -507,6 +639,101 @@ def create_app(
         resp.headers["ETag"] = etag
         resp.headers["Cache-Control"] = "no-cache"
         return resp
+
+    @app.get("/api/status")
+    def api_status():
+        payload, _body, etag, counts = _get_overview_snapshot()
+        if request.headers.get("If-None-Match") == etag:
+            resp = app.make_response(("", 304))
+            resp.headers["ETag"] = etag
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+        resp = jsonify(
+            {
+                "ok": True,
+                "etag": etag,
+                "counts": counts,
+                "codex": payload["codex"],
+                "pipeline": payload["pipeline"],
+                "cooldown_retries": payload["cooldown_retries"],
+            }
+        )
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    @app.get("/api/accounts")
+    def api_accounts_paginated():
+        payload, _body, etag, counts = _get_overview_snapshot()
+        accounts = payload["accounts"]
+        flt = str(request.args.get("filter") or "all").strip().lower()
+        query = str(request.args.get("q") or "").strip().lower()
+        try:
+            page = max(1, int(request.args.get("page") or 1))
+        except ValueError:
+            page = 1
+        try:
+            size = int(request.args.get("size") or 50)
+        except ValueError:
+            size = 50
+        size = max(1, min(500, size))
+
+        def _matches(acc: dict[str, Any]) -> bool:
+            st = str(acc.get("codex_status") or "pending").lower()
+            has_cred = bool(acc.get("has_credential") or acc.get("credential_id"))
+            if flt == "phone_unverified" and acc.get("phone_verified"):
+                return False
+            if flt == "phone_verified" and not acc.get("phone_verified"):
+                return False
+            if flt == "success" and not (has_cred or st == "success"):
+                return False
+            if flt == "failed" and st not in {"failed", "stopped", "deactivated"}:
+                return False
+            if flt == "active" and st not in {"queued", "running", "retry_wait", "stopping"}:
+                return False
+            if flt == "pending" and (has_cred or st in {"queued", "running", "retry_wait", "stopping", "failed", "stopped", "deactivated"}):
+                return False
+            if query:
+                haystack = " ".join(
+                    str(v or "")
+                    for v in (
+                        acc.get("email"),
+                        acc.get("source"),
+                        acc.get("codex_status"),
+                        acc.get("codex_message"),
+                        acc.get("phone_number"),
+                    )
+                ).lower()
+                if query not in haystack:
+                    return False
+            return True
+
+        filtered = [acc for acc in accounts if _matches(acc)]
+        total = len(filtered)
+        has_pagination = any(k in request.args for k in ("page", "size", "filter", "q"))
+        if has_pagination:
+            total_pages = max(1, (total + size - 1) // size)
+            page = min(page, total_pages)
+            start = (page - 1) * size
+            page_items = filtered[start : start + size]
+        else:
+            total_pages = 1
+            page = 1
+            size = total
+            page_items = filtered
+        return jsonify(
+            {
+                "ok": True,
+                "etag": etag,
+                "page": page,
+                "size": size,
+                "total": total,
+                "total_pages": total_pages,
+                "counts": counts,
+                "items": page_items,
+                "accounts": page_items,
+            }
+        )
 
     @app.post("/api/accounts/<account_id>/cooldown-retry")
     def schedule_account_cooldown_retry(account_id: str):
@@ -546,10 +773,6 @@ def create_app(
         except Exception as exc:
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 400
         return jsonify({"ok": True, **result})
-
-    @app.get("/api/accounts")
-    def list_accounts():
-        return jsonify({"ok": True, "accounts": _account_rows()})
 
     @app.post("/api/v1/integration/accounts/submit")
     def integration_submit_account():

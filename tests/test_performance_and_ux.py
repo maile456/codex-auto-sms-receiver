@@ -129,3 +129,37 @@ def test_sms_statistics_incremental_cache_and_cost_metrics(tmp_path: Path, monke
     assert parse_calls == ["codex-acct2-run2-a1.log"]
     assert stats2["summary"]["today_verified"] == 2
     assert stats2["summary"]["today_cost"] == "0.2275"
+
+
+def test_api_status_and_server_paginated_accounts(tmp_path: Path) -> None:
+    client, store, _ = _make_client(tmp_path)
+    store.import_text(
+        "password_totp",
+        "\n".join(
+            [
+                "alpha@example.com----p1----JBSWY3DPEHPK3PXP",
+                "beta@example.com----p2----JBSWY3DPEHPK3PXP",
+                "gamma@example.com----p3----JBSWY3DPEHPK3PXP",
+            ]
+        ),
+    )
+
+    st1 = client.get("/api/status")
+    assert st1.status_code == 200
+    st_json = st1.get_json()
+    assert st_json["counts"]["total"] == 3
+    etag = st1.headers.get("ETag")
+    assert etag
+    assert client.get("/api/status", headers={"If-None-Match": etag}).status_code == 304
+
+    p1 = client.get("/api/accounts?page=1&size=2").get_json()
+    assert p1["total"] == 3
+    assert p1["total_pages"] == 2
+    assert len(p1["items"]) == 2
+
+    p2 = client.get("/api/accounts?page=2&size=2").get_json()
+    assert len(p2["items"]) == 1
+
+    searched = client.get("/api/accounts?q=beta").get_json()
+    assert searched["total"] == 1
+    assert searched["items"][0]["email"] == "beta@example.com"
