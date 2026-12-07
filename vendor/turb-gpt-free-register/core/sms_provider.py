@@ -491,8 +491,9 @@ def wait_for_sms_code(
                 raise SmsProviderError("激活已被取消（STATUS_CANCEL）")
             # STATUS_WAIT_CODE / STATUS_WAIT_RETRY:* / STATUS_WAIT_RESEND → 继续等
             remaining = max(0, int(deadline - time.time()))
-            logger.info(f"[SMS] 第 {round_no} 轮未收到验证码，状态={text}，{interval}s 后重试（剩余 {remaining}s）")
-            time.sleep(interval)
+            sleep_sec = min(2, interval) if (time.time() - (deadline - total_wait)) < 15 else min(4, interval)
+            logger.info(f"[SMS] 第 {round_no} 轮未收到验证码，状态={text}，{sleep_sec}s 后重试（剩余 {remaining}s）")
+            time.sleep(sleep_sec)
 
         raise SmsCodeTimeout(f"等待短信超时（>{total_wait}s），activation_id={activation_id}")
     finally:

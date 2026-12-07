@@ -261,8 +261,8 @@ class _HeroFallbackProvider:
             timeout = max(30, int(os.getenv("SMS_TIMEOUT", "120") or 120))
         except ValueError:
             timeout = 120
-        deadline = time.monotonic() + timeout
-        poll_interval = 5
+        started = time.monotonic()
+        deadline = started + timeout
         round_no = 0
         while time.monotonic() < deadline:
             round_no += 1
@@ -287,6 +287,7 @@ class _HeroFallbackProvider:
             remaining = max(0, int(deadline - time.monotonic()))
             if remaining <= 0:
                 break
+            poll_interval = 2 if (time.monotonic() - started) < 15 else 4
             time.sleep(min(poll_interval, remaining))
         raise self._base.SmsCodeTimeout(f"Hero-SMS 等待验证码超时 activation_id={activation_id}")
 

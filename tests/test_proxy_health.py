@@ -92,3 +92,37 @@ def test_codex_manager_cools_down_403_proxy(tmp_path: Path) -> None:
     assert snap["http://127.0.0.1:31100"]["healthy"] is False
     assert snap["http://127.0.0.1:31100"]["cooldown_remaining"] > 200
     assert snap["http://127.0.0.1:31101"]["healthy"] is True
+
+
+def test_pipeline_circuit_breaker_on_no_balance_and_proxy_storm(tmp_path: Path) -> None:
+    settings = SimpleNamespace(
+        project_root=tmp_path,
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+    )
+    store = MailboxStore(tmp_path / "data")
+    store.import_text("password_totp", "cb@example.com----pass123----JBSWY3DPEHPK3PXP")
+    mgr = CodexJobManager(settings, store)
+
+    # 1) NO_BALANCE immediately pauses running pipeline
+    pipe1 = {"id": "p1", "status": "running", "retry_backoff_seconds": 10, "stop_requested": False}
+    job1 = {"id": "j1", "email": "cb@example.com", "attempt": 1, "max_attempts": 1, "reauth": False, "stop_requested": False}
+    mgr._handle_result_locked(
+        job1,
+        {"error_type": "SmartSmsStop", "error": "[smart_sms:sms_no_balance] HeroSMS 余额不足"},
+        pipe1,
+    )
+    assert pipe1["status"] == "paused"
+    assert "余额不足" in pipe1.get("circuit_breaker_reason", "")
+
+    # 2) 5 consecutive proxy errors pause running pipeline
+    pipe2 = {"id": "p2", "status": "running", "retry_backoff_seconds": 10, "stop_requested": False}
+    for idx in range(5):
+        job_i = {"id": f"jp-{idx}", "email": "cb@example.com", "attempt": 1, "max_attempts": 1, "reauth": False, "stop_requested": False}
+        mgr._handle_result_locked(
+            job_i,
+            {"error_type": "ProxyError", "error": "ProxyError: curl: (56) Proxy CONNECT aborted"},
+            pipe2,
+        )
+    assert pipe2["status"] == "paused"
+    assert "连续 5 次代理连接中断" in pipe2.get("circuit_breaker_reason", "")

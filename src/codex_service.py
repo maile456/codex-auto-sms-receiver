@@ -804,6 +804,8 @@ class CodexJobManager:
         if status == "success":
             if assigned_proxy:
                 self._proxy_router.record_success(assigned_proxy)
+            if isinstance(pipeline, dict):
+                pipeline["consecutive_proxy_errors"] = 0
             phone_verified, phone_number = self._phone_status_from_log(job.get("log_path"))
             reauth = bool(job.get("reauth"))
             job.update(
@@ -857,6 +859,27 @@ class CodexJobManager:
             return
 
         failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
+        if isinstance(pipeline, dict):
+            if failure_code in {"sms_no_balance", "sms_bad_key"}:
+                if str(pipeline.get("status") or "") == "running":
+                    pipeline["status"] = "paused"
+                    pipeline["circuit_breaker_reason"] = (
+                        "接码平台余额不足，已自动熔断暂停流水线"
+                        if failure_code == "sms_no_balance"
+                        else "接码平台 API Key 无效，已自动熔断暂停流水线"
+                    )
+            elif failure_code == "transient_network" and any(
+                k in message.casefold() for k in ("proxy", "curl: (56)", "curl: (7)", "bad gateway")
+            ):
+                consec = int(pipeline.get("consecutive_proxy_errors") or 0) + 1
+                pipeline["consecutive_proxy_errors"] = consec
+                if consec >= 5 and str(pipeline.get("status") or "") == "running":
+                    pipeline["status"] = "paused"
+                    pipeline["circuit_breaker_reason"] = (
+                        f"连续 {consec} 次代理连接中断，已自动熔断暂停流水线保护剩余账号"
+                    )
+            else:
+                pipeline["consecutive_proxy_errors"] = 0
         if assigned_proxy and (
             failure_code
             in {

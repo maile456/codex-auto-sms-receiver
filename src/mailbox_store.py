@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +65,7 @@ class MailboxStore:
         self._lock = threading.RLock()
         self._cache_sig: tuple[int, int] | None = None
         self._cache_records: dict[str, dict] | None = None
+        self._last_backup_ts: float = 0.0
 
     def _read(self, *, readonly: bool = False) -> dict[str, dict]:
         try:
@@ -95,6 +97,7 @@ class MailboxStore:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, self.path)
+        self._maybe_backup()
         try:
             stat = self.path.stat()
             self._cache_sig = (stat.st_mtime_ns, stat.st_size)
@@ -102,6 +105,27 @@ class MailboxStore:
         except OSError:
             self._cache_sig = None
             self._cache_records = None
+
+    def _maybe_backup(self) -> None:
+        now = time.time()
+        if now - self._last_backup_ts < 3600 or not self.path.is_file():
+            return
+        self._last_backup_ts = now
+        try:
+            backup_dir = self.data_dir / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            target = backup_dir / f"mailboxes-{stamp}.json"
+            if not target.exists():
+                target.write_bytes(self.path.read_bytes())
+            existing = sorted(backup_dir.glob("mailboxes-*.json"))
+            for stale in existing[:-5]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     @staticmethod
     def _id(email: str) -> str:

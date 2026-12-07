@@ -389,6 +389,8 @@ class _RuntimeSmsCoordinator:
         self._lock = threading.RLock()
         self._routes: dict[str, _ActivationRoute] = {}
         self._country_cursor = 0
+        self._price_cache: dict[tuple[str, str, str], tuple[float, list[Decimal], bool]] = {}
+        self._oos_until: dict[str, float] = {}
 
     def route_for(self, activation_id: Any) -> _ActivationRoute | None:
         key = str(activation_id or "").strip()
@@ -453,6 +455,16 @@ class _RuntimeSmsCoordinator:
             self._country_cursor = next_index
 
     def _hero_price_candidates(self, http: Any, country: str) -> tuple[list[Decimal], bool]:
+        minimum = _env_price("HERO_SMS_MIN_PRICE")
+        country_max_prices = _env_country_max_prices()
+        maximum = country_max_prices.get(str(country).strip()) or _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
+        cache_key = (str(country).strip(), _price_text(minimum), _price_text(maximum))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._price_cache.get(cache_key)
+            if cached is not None and now - cached[0] < 60.0:
+                return list(cached[1]), cached[2]
+
         payloads: list[Any] = []
         for action, extras in (
             ("getPricesExtended", {"freePrice": "true"}),
@@ -479,9 +491,6 @@ class _RuntimeSmsCoordinator:
         if not payloads:
             return [], False
         tiers = merge_price_tiers(payloads)
-        minimum = _env_price("HERO_SMS_MIN_PRICE")
-        country_max_prices = _env_country_max_prices()
-        maximum = country_max_prices.get(str(country).strip()) or _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
         filtered = filter_price_tiers(
             tiers,
             min_price=_price_text(minimum),
@@ -497,7 +506,10 @@ class _RuntimeSmsCoordinator:
                 continue
             if value > 0 and value not in prices:
                 prices.append(value)
-        return sorted(prices), True
+        sorted_prices = sorted(prices)
+        with self._lock:
+            self._price_cache[cache_key] = (time.monotonic(), list(sorted_prices), True)
+        return sorted_prices, True
 
     @staticmethod
     def _preferred_first(prices: list[Decimal], preferred: Decimal | None) -> list[Decimal]:
@@ -513,6 +525,13 @@ class _RuntimeSmsCoordinator:
         country: str | None = None,
     ) -> tuple[str, str, _ActivationRoute]:
         countries = self._hero_countries(country)
+        if len(countries) > 1:
+            now_mono = time.monotonic()
+            with self._lock:
+                in_stock = [c for c in countries if self._oos_until.get(c, 0.0) <= now_mono]
+                cooling = [c for c in countries if self._oos_until.get(c, 0.0) > now_mono]
+            if in_stock:
+                countries = [*in_stock, *cooling]
         minimum = _env_price("HERO_SMS_MIN_PRICE")
         maximum = _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
         country_max_prices = _env_country_max_prices()
@@ -557,6 +576,7 @@ class _RuntimeSmsCoordinator:
 
         last_error: Exception | None = None
         for attempt in attempts:
+            country_had_no_numbers = False
             prices: list[Decimal | None] = list(attempt["prices"])
             if not prices:
                 # A minimum cannot be enforced by Hero's legacy getNumber API
@@ -595,6 +615,7 @@ class _RuntimeSmsCoordinator:
                     except Exception as exc:
                         last_error = exc
                         if isinstance(exc, getattr(self.module, "SmsNoNumbersError", ())):
+                            country_had_no_numbers = True
                             continue
                         # A price-specific rejection may still succeed on the
                         # next catalog tier/country. If every Hero attempt
@@ -617,6 +638,8 @@ class _RuntimeSmsCoordinator:
                     if isinstance(acquired, dict):
                         acquired[activation_id] = time.time()
                     self._advance_country_cursor(attempt["country"])
+                    with self._lock:
+                        self._oos_until.pop(attempt["country"], None)
                     logger = getattr(self.module, "logger", None)
                     if logger is not None:
                         logger.info(
@@ -630,6 +653,9 @@ class _RuntimeSmsCoordinator:
                         status_action="getStatusV2" if action == "getNumberV2" else "getStatus",
                         country=attempt["country"],
                     )
+            if country_had_no_numbers:
+                with self._lock:
+                    self._oos_until[attempt["country"]] = time.monotonic() + 30.0
         if last_error is not None:
             raise last_error
         no_numbers = getattr(self.module, "SmsNoNumbersError", HeroSmsNoNumbersError)
