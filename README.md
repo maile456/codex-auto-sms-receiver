@@ -1,148 +1,110 @@
-# Codex Auto SMS Receiver
+<div align="center">
 
-基于 **HeroSMS / Getatext** 与 **Protocol + CloakBrowser 自动兜底闭环** 的 Codex 自动接码与 OAuth 登录控制台，支持邮箱 OTP、密码 + TOTP 2FA、多代理池测活与管理、批量流水线任务、凭证导出、额度查询及脱敏日志审计。
+# ⚡ Codex Auto SMS Receiver
+
+**面向自有 / 已授权 ChatGPT 账号的高性能 Codex OAuth 自动接码与凭证管理控制台**
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![WSGI](https://img.shields.io/badge/Server-Flask%20%2B%20Waitress-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
+[![Browser Fallback](https://img.shields.io/badge/409%20Fallback-CloakBrowser%20%2F%20Roxy-46D5A7)](https://github.com/maile456/codex-auto-sms-receiver)
+[![Tests](https://img.shields.io/badge/Tests-113%20Passing-2EA043)](#测试)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Protocol 协议直连 · 分国限价优先队列 · 缺货/409 自动兜底闭环 · 内置两跳链式代理 · 千级账号流畅调度
+
+[功能亮点](#-核心架构与亮点) · [界面预览](#-界面预览) · [快速部署](#-快速开始) · [配置参考](#-环境变量参考) · [安全说明](#-数据安全与合规声明)
+
+</div>
 
 > [!IMPORTANT]
-> 本项目只处理由使用者本人持有或已获得明确授权的现有 ChatGPT 账号，不创建账号，也不包含任何注册入口。请遵守相关服务条款及所在地区的法律法规。
+> 本项目**仅处理由使用者本人持有或已获得明确授权的现有 ChatGPT 账号**，不包含任何账号注册入口，也不会创建新账号。请严格遵守相关服务条款及所在地区的法律法规。
 
-## 界面预览
+---
 
-### 账号导入与任务工作区
+## 🎯 核心架构与亮点
 
-![账号导入与任务工作区](docs/images/dashboard-import.png)
+### 全自动闭环调度架构
 
-### 接码统计与号码明细
-
-![接码统计与号码明细](docs/images/sms-statistics-redacted.png)
-
-> 预览图中的账号素材均为占位内容，号码明细已经匿名化处理。
-
-## 核心亮点
-
-### 1. 双接码平台 + 实时余额监控
-- 同时支持 **HeroSMS**（最多 10 个国家 ID 优先队列、价格区间、库存目录搜索）与 **Getatext**（美国高质量号码）。
-- 顶部导航栏内置 **双平台实时余额胶囊**（HeroSMS / Getatext），低余额（`< $0.50`）自动高亮预警，点击可手动刷新。
-
-### 2. Protocol 优先 + 409 自动退化 CloakBrowser 闭环兜底
-- 默认采用高性能 `protocol` 协议直连，低资源占用、支持多路并发。
-- 当开启 `AUTO_CLOAK_FALLBACK_ON_409=1` 时，若协议登录在 `/add-phone` 阶段遇到 OpenAI `409 (session_invalid)` 风控，系统自动将该账号降级切入 **CloakBrowser 反指纹浏览器 + HeroSMS** 重跑，无需人工干预即可完成闭环。
-- 内置 **单槽并发保护**：无论是自动 409 兜底还是手动选择 `cloak` 驱动，CloakBrowser 实例始终严格限制为 **最大 1 并发**，避免多开无头浏览器撑爆服务器内存。
-- 支持 **CloakBrowser 接码状态自动识别**（完成手机 OTP 回调或跳过验证页后准确标记 `已接码`，并在列表中显示 `Cloak 兜底` 标识）。
-
-### 3. 多代理池调度、并发测活与一键清废
-- `PROXY_POOL` 支持 JSON 数组、逗号或换行配置多条 `http/https/socks5` 代理。
-- **OAuth 登录、接码风控重试、账号额度查询（`codex_quota`）** 均自动接入代理池并支持失败切换重试。
-- WebUI 内置代理池管理：**并发测活（返回延迟与出口 IP）** 与 **一键踢除失效节点**，无需手改 `.env`。
-
-### 4. WebUI 性能与交互体验优化
-- **生产级 WSGI + Gzip 压缩**：内置 `Waitress` 服务与自动 Gzip 压缩（首页体积压缩约 75%）。
-- **智能可见性轮询**：任务运行中 2 秒刷新、空闲降频至 10 秒、浏览器标签页隐藏时自动暂停轮询，切回立即同步。
-- **高效运维工具**：
-  - 状态快捷筛选胶囊（全部 / 待处理 / 运行中 / 成功 / 失败 / 未接码）+ `/` 快捷键快速聚焦搜索框。
-  - 账号行一键打开 **最新运行日志弹窗**，自动高亮错误/警告/成功关键行。
-  - **素材弹窗** 支持一键复制账号、密码、实时倒计时 2FA 验证码（HTTP 环境兼容）。
-  - 支持 **一键复制已选邮箱**、可折叠导入面板（记忆折叠状态）、流水线完成自动汇总提示并刷新额度。
-
-### 5. 凭证管理、库存与安全访问
-- **多格式导入**：Outlook（Graph 直连）、iCloud 取码 API Key、通用验证码 URL（HTML/JSON/文本）、账号密码 + TOTP 2FA（本机生成验证码）。
-- **多格式导出**：Codex 原始 JSON（ZIP）、Sub2API `sub2api-data` JSON（优先写入 Plus 到期时间），以及按原始导入格式分组导出账号素材（支持区分 `未接码 / 已接码`）。
-- **卖家库存视图**：横向展示套餐、Plus 剩余天数/到期日、动态额度窗口、进度条、重置倒计时与导出计数。
-- **管理员鉴权**：支持配置 `WEBUI_AUTH_CODE` 开启密码登录与会话 Cookie 保护，便于在云服务器安全部署。
-
-## 工作流程
-
-```text
-导入已有账号登录素材（Outlook / 取码 URL / 密码 + TOTP 2FA）
-        ↓
-Protocol 协议登录 OpenAI 授权页并自动完成邮箱 OTP / 2FA
-        ↓
-需要手机验证 → 调用 Getatext / HeroSMS 取号并提交短信验证码
-        ↓
-若遇 409 session_invalid（且开启 AUTO_CLOAK_FALLBACK_ON_409=1）
-        └─► 自动降级 CloakBrowser + HeroSMS（单槽排队）完成闭环
-        ↓
-完成 Codex OAuth 回调，本地归档凭证、接码状态、额度与脱敏日志
+```mermaid
+flowchart LR
+    A["导入已有账号<br/>Outlook / URL / 密码+TOTP"] --> B["Protocol 协议直连<br/>多代理池轮询"]
+    B --> C{"需要手机验证?"}
+    C -- 否 --> H["OAuth 回调换 Token<br/>归档凭证 + 刷新额度"]
+    C -- 是 --> D["主接码平台<br/>HeroSMS 分国限价队列 / Getatext"]
+    D -- "Getatext 缺货" --> E["同会话无缝回退<br/>HeroSMS 优先队列"]
+    D -- "遇 409 session_invalid" --> F["自动降级 CloakBrowser<br/>严格单槽并发防爆内存"]
+    D -- "遇限流 send_limited" --> G["一键冷却重跑队列<br/>后台定时自动重试"]
+    E --> H
+    F --> H
+    G -. 冷却到期 .-> B
 ```
 
-## 环境要求
+### 为什么好用
 
-- Python 3.10 或更高版本（推荐 3.11 / 3.12）
-- 可正常访问 OpenAI、Microsoft Graph 及接码平台的网络环境（或配置 `PROXY_POOL`）
+| 模块 | 核心能力 |
+| --- | --- |
+| **📱 双接码平台 + 分国独立限价** | 同时支持 **HeroSMS**（最多 10 国拖拽优先队列，**支持每个国家单独设置价格上限**，如西班牙 `≤$0.10` → 泰国 `≤$0.13`）与 **Getatext**；Getatext 缺货时同会话无缝回退 HeroSMS；顶部实时展示双平台余额并支持低余额预警。 |
+| **🛡️ 409 闭环兜底 + 限流冷却** | 默认走高性能 `protocol` 协议直连；遇 OpenAI `409 (session_invalid)` 时自动退化至 **CloakBrowser 反指纹浏览器** 补跑（严格单槽并发 1，防撑爆内存）；遇 `phone_rate_limited` 可一键加入后台 **15 分钟冷却重跑队列**，关掉网页也会按时自动执行。 |
+| **🔗 内置两跳链式代理引擎** | 纯 Python `asyncio` 内置转发器，**无需 SSH 或外部脚本**：直接在 WebUI 配置「第一跳中转（Clash / Mihomo）」+「第二跳住宅代理（支持 `host:port:user:pass` 等常见格式）」，一键启动并自动写入 `PROXY_POOL`；配合可视化代理卡片、并发测活（延迟 + 出口 IP）与一键踢废。 |
+| **⚡ 千级账号级性能优化** | 服务端内存指纹缓存 + `ETag / 304 Not Modified`（无变更零重算、零流量）；首页 HTML 预渲染与预压缩缓存；日志按文件 `(mtime, size)` 增量解析；前端定时轮询切换至轻量 `/api/status` + 服务端分页 `/api/accounts` + **单行 DOM 原地局部更新**，运行中零闪烁。 |
+| **📊 成本看板与库存管理** | 实时统计 **今日花费**、**单号成功成本**、**余额预估可跑账号数**；支持 Codex 原始 JSON（ZIP）与 Sub2API `sub2api-data` 导出；账号库存横向展示套餐、Plus 到期日、动态额度窗口与导出计数；支持单账号一键日志弹窗、素材页实时 2FA 动态码与快捷复制。 |
+| **🔐 生产级安全部署** | 内置 `Waitress` 生产级 WSGI + Gzip 自动压缩；支持 `WEBUI_AUTH_CODE` 管理员密码登录与会话 Cookie 保护；日志自动脱敏（隐藏 Key / Token / OTP / 手机号）。 |
+
+---
+
+## 🖼️ 界面预览
+
+| 账号导入与批量任务工作区 | 接码统计、成本看板与号码明细 |
+| :---: | :---: |
+| ![账号导入与任务工作区](docs/images/dashboard-import.png) | ![接码统计与号码明细](docs/images/sms-statistics-redacted.png) |
+
+> *注：预览图中的账号素材均为占位内容，号码明细已做匿名化脱敏处理。*
+
+---
+
+## 🚀 快速开始
+
+### 环境要求
+- **Python 3.10+**（推荐 3.11 / 3.12）
 - HeroSMS 和/或 Getatext API Key
-- 如需启用 **409 自动退化 CloakBrowser 兜底**，需安装 `cloakbrowser` 及 Chromium 运行依赖
-- 一个或多个由你本人持有或已获授权的现有 ChatGPT 账号
+- 可访问 OpenAI 与接码平台的网络环境（或直接通过 WebUI 内置的代理池 / 链式代理配置）
+- *（可选）* 如需启用 409 自动退化 CloakBrowser 兜底，安装 `pip install cloakbrowser`
 
-## 快速开始
-
-### 1. 安装依赖
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
-
-Linux / macOS：
+### 1. 克隆并安装依赖
 
 ```bash
+git clone https://github.com/maile456/codex-auto-sms-receiver.git
+cd codex-auto-sms-receiver
+
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate        # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-如需启用 CloakBrowser 兜底（可选）：
+### 2. 初始化配置
 
 ```bash
-pip install cloakbrowser
+cp .env.example .env             # Windows PowerShell: Copy-Item .env.example .env
 ```
 
-### 2. 创建本地配置
+本地运行可直接跳过手改 `.env`，启动后按 WebUI 顶部的 **4 步首次配置进度条**（`接码 Key → 国家队列 → 代理网络 → 一键自检`）可视化完成全部配置。
 
-```bash
-cp .env.example .env
-# PowerShell: Copy-Item .env.example .env
-```
-
-编辑 `.env`（或在 WebUI 的接码配置页填写），常用配置如下：
-
-```dotenv
-# 监听与安全（服务器部署请务必配置 WEBUI_AUTH_CODE）
-WEBUI_HOST=127.0.0.1
-WEBUI_PORT=5015
-WEBUI_AUTH_CODE=your_strong_password
-
-# 主接码平台：hero 或 getatext
-SMS_PROVIDER=hero
-HERO_SMS_API_KEY=your_hero_api_key
-HERO_SMS_COUNTRIES=33,187
-HERO_SMS_MAX_PRICE=0.11
-
-# 可选：Getatext
-GETATEXT_API_KEY=
-
-# 409 自动退化 CloakBrowser 兜底
-CODEX_OAUTH_DRIVER=protocol
-AUTO_CLOAK_FALLBACK_ON_409=1
-CLOAK_HEADLESS=1
-
-# 可选：多代理池（JSON 数组）
-PROXY_POOL=["http://user:pass@host1:port","http://user:pass@host2:port"]
-```
+> [!TIP]
+> 若部署在云服务器上并监听 `0.0.0.0`，请务必先在 `.env` 中设置 `WEBUI_AUTH_CODE=你的强密码` 以启用管理员鉴权。
 
 ### 3. 启动服务
 
-本地开发 / Windows 启动：
-
-```powershell
+```bash
+# 本机启动
 python app.py --host 127.0.0.1 --port 5015
 ```
 
-浏览器访问：<http://127.0.0.1:5015>
+浏览器访问 **<http://127.0.0.1:5015>**。
 
-> [!TIP]
-> 本机运行默认不设登录密码时仅允许回环地址访问；如需部署到云服务器并监听 `0.0.0.0`，请务必在 `.env` 中设置 `WEBUI_AUTH_CODE`，服务将自动启用管理员登录鉴权，并推荐使用 HTTPS 反向代理。
+<details>
+<summary><b>🐧 Linux 云服务器 systemd 守护进程部署示例（点击展开）</b></summary>
 
-### 4. Linux 服务器 `systemd` 部署示例
+创建 `/etc/systemd/system/codex-auto-sms-receiver.service`：
 
 ```ini
 [Unit]
@@ -161,7 +123,7 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=multi-user.target
 ```
 
-启用并启动服务：
+启用并启动：
 
 ```bash
 sudo systemctl daemon-reload
@@ -169,84 +131,107 @@ sudo systemctl enable --now codex-auto-sms-receiver
 sudo systemctl status codex-auto-sms-receiver
 ```
 
-## 账号导入格式
+</details>
+
+---
+
+## 📥 账号导入格式
+
+WebUI 支持 **「自动识别」** 混合粘贴，也可手动指定来源：
 
 | 导入类型 | 每行格式 | 说明 |
 | --- | --- | --- |
-| Outlook | `email----邮箱密码----clientId----refreshToken` | 默认直连 Microsoft Graph 读取验证码 |
-| iCloud 取码 API Key | `email----API_KEY` | 本机自动构造 HTTPS 查询地址 |
-| 通用验证码 URL | `email----https://example.com/code` | 支持纯文本、JSON 及网页收件箱，详见 [邮箱取码 URL 接入规范](docs/邮箱取码URL接入规范.md) |
-| 密码 + TOTP 2FA | `email\|ChatGPT密码\|Base32格式2FA密钥` | 本机按 TOTP 标准生成动态码，支持 `protocol` 与 `cloak` 兜底 |
+| **密码 + TOTP 2FA** | `email----ChatGPT密码----Base32密钥` 或 `email\|密码\|密钥` | 本机按 TOTP 标准生成动态码，支持 `protocol` 与 `cloak` 兜底 |
+| **Outlook / Hotmail** | `email----邮箱密码----clientId----refreshToken` | 默认直连 Microsoft Graph 读取验证码，不经第三方中转 |
+| **通用验证码 URL** | `email----https://example.com/code` | 支持纯文本 / JSON / HTML 收件箱，详见 [取码 URL 规范](docs/邮箱取码URL接入规范.md) |
+| **iCloud 取码 API Key** | `email----API_KEY` | 本机自动构造 HTTPS 查询地址 |
 
-其他本机项目可通过接口提交邮箱并查询任务状态，详见 [邮箱任务对接 README](docs/INTEGRATION_README.md)。
+> 其他本机系统可通过标准化 HTTP 接口对接任务提交与状态查询，详见 [INTEGRATION_README.md](docs/INTEGRATION_README.md)。
 
-## 关键环境变量参考
+---
 
-| 变量 | 说明 | 默认值 |
-| --- | --- | --- |
-| `WEBUI_HOST` / `WEBUI_PORT` | WebUI 监听地址与端口 | `127.0.0.1` / `5015` |
-| `WEBUI_AUTH_CODE` | 管理员登录密码（远程访问必填） | 空 |
-| `CODEX_OAUTH_DRIVER` | OAuth 驱动：`protocol` / `cloak` / `roxy` | `protocol` |
-| `AUTO_CLOAK_FALLBACK_ON_409` | 遇 409 会话失效自动切换 CloakBrowser 兜底（`1`/`0`） | `1` |
-| `SMS_PROVIDER` | 主接码平台：`hero` / `getatext` | `hero` |
-| `HERO_SMS_API_KEY` | HeroSMS API Key | 空 |
-| `HERO_SMS_COUNTRIES` | HeroSMS 国家 ID 优先队列（最多 10 个，逗号分隔） | `33` |
-| `HERO_SMS_MAX_PRICE` | HeroSMS 单号最高价格 | `0.11` |
-| `GETATEXT_API_KEY` | Getatext API Key | 空 |
-| `SMS_FALLBACK_HERO_COUNTRY` | 409 兜底回退 HeroSMS 时使用的国家 ID | `187` |
-| `SMS_FALLBACK_HERO_MAX_PRICE` | 409 兜底回退 HeroSMS 时的最高价格 | `0.5` |
-| `PROXY_POOL` | 多代理池（JSON 数组 / 逗号 / 换行分隔） | 空（直连） |
-| `CODEX_JOB_TIMEOUT_SECONDS` | 单账号执行硬超时（秒） | `600` |
-| `CODEX_PIPELINE_MAX_CONCURRENCY` | 流水线最大并发上限（1～20） | `10` |
+## ⚙️ 环境变量参考
 
-## 数据安全
+绝大部分参数均可直接在 WebUI「接码配置」的 **4 个分类标签（接码平台 / 代理网络 / 登录驱动 / 高级设置）** 中可视化修改并统一保存。
 
-以下敏感文件已通过 `.gitignore` 排除，仅保留在运行主机本地：
+<details>
+<summary><b>📋 完整 .env 环境变量清单（点击展开）</b></summary>
 
-```text
-.env                         本地配置、API Key、代理池与管理密码
-data/mailboxes.json          账号登录素材
-data/pipeline-state.json     流水线状态
-data/codex_accounts/         Codex OAuth 凭证
-logs/                        OAuth 与服务运行日志
-ops/*.py, ops/*.sh, ops/*.txt 本地临时运维/诊断脚本
-```
+| 分类 | 变量名 | 说明 | 默认值 |
+| --- | --- | --- | --- |
+| **服务与安全** | `WEBUI_HOST` / `WEBUI_PORT` | 监听地址与端口 | `127.0.0.1` / `5015` |
+| | `WEBUI_AUTH_CODE` | 管理员登录密码（监听 `0.0.0.0` 时强烈建议设置） | 空 |
+| **接码平台** | `SMS_PROVIDER` | 主接码平台：`hero` 或 `getatext` | `hero` |
+| | `HERO_SMS_API_KEY` | HeroSMS API Key | 空 |
+| | `HERO_SMS_COUNTRIES` | 国家 ID 优先队列（最多 10 个，如 `56,52`） | `33` |
+| | `HERO_SMS_COUNTRY_MAX_PRICES` | 按国家独立限价（如 `56:0.10,52:0.13`） | 空 |
+| | `HERO_SMS_MAX_PRICE` | 全局单号最高价（未设分国限价时生效） | `0.11` |
+| | `GETATEXT_API_KEY` | Getatext API Key | 空 |
+| | `SMS_FALLBACK_HERO_ON_NO_NUMBERS` | Getatext 缺货时自动无缝回退 HeroSMS（`1`/`0`） | `1` |
+| **驱动与兜底** | `CODEX_OAUTH_DRIVER` | OAuth 驱动：`protocol` / `cloak` / `roxy` | `protocol` |
+| | `AUTO_CLOAK_FALLBACK_ON_409` | 遇 409 自动降级 CloakBrowser 兜底（`1`/`0`） | `1` |
+| | `CLOAK_HEADLESS` / `CLOAK_LICENSE_KEY` | CloakBrowser 无头开关 / 可选商业授权 Key | `1` / 空 |
+| **代理与调度** | `PROXY_POOL` | 多代理池（JSON 数组 / 逗号 / 换行分隔） | 空（直连） |
+| | `CODEX_JOB_TIMEOUT_SECONDS` | 单账号执行硬超时（120–3600 秒） | `600` |
+| | `CODEX_PIPELINE_MAX_CONCURRENCY` | 流水线并发上限（1–20） | `10` |
+| | `SMS_RETRY_FRAUD_GUARD` / `SMS_RETRY_SMS_TIMEOUT` | 风控拒发 / 收码超时换号上限（1–10） | `2` / `3` |
 
-开源、备份或二次提交前，请务必确认以上路径未被加入版本控制。
+</details>
 
-## 项目结构
+---
+
+## 🗂️ 项目结构
 
 ```text
-app.py                         应用入口（Waitress / Flask）
-src/                           WebUI 后端、任务调度、额度查询、双接码平台集成
-manager/                       接码重试策略与运行时覆盖层
-templates/                     WebUI 主控制台与管理员登录页
-tests/                         自动化测试套件
-vendor/turb-gpt-free-register/ OAuth、OTP、CloakBrowser 与 Sentinel 运行时快照
-docs/                          接口规范与预览图
-data/                          本地账号、状态与凭证（不入库）
-logs/                          本地运行日志（不入库）
+codex-auto-sms-receiver/
+├── app.py                          # 应用入口（Waitress / Flask）
+├── src/
+│   ├── webapp.py                   # WebUI 后端 API、ETag/304 缓存、冷却调度与鉴权
+│   ├── codex_service.py            # 流水线并发调度、409 Cloak 兜底与单槽并发控制
+│   ├── codex_worker.py             # 独立子进程 Worker 执行器
+│   ├── hero_sms.py                 # HeroSMS 分国限价队列与取码适配器
+│   ├── getatext_sms.py             # Getatext 接码适配器
+│   ├── proxy_chain.py              # 内置 asyncio 两跳链式代理引擎
+│   ├── codex_quota.py              # 多代理池额度与 Plus 套餐查询
+│   ├── artifact_store.py           # 凭证归档、脱敏日志、增量解析缓存与成本统计
+│   └── sms_config.py               # .env 原子读写与配置校验
+├── manager/
+│   ├── sms_retry_policy.py         # 智能换号 / 风控熔断 / 409 会话失效分类器
+│   └── sms_runtime_overlay.py      # 接码运行时覆盖层（含 Getatext 缺货无缝回退）
+├── templates/                      # 单页响应式深色控制台与管理员登录页
+├── tests/                          # 113 项自动化单元测试套件
+└── vendor/turb-gpt-free-register/  # 上游 OAuth / Sentinel / Cloak 运行时快照
 ```
 
-## 测试
+---
 
-```powershell
+## 🧪 测试
+
+```bash
 python -m pytest -q
 ```
 
-核心测试覆盖：
-- 409 自动退化 CloakBrowser 兜底与并发槽位限制（`tests/test_hero_fallback_409.py`）
-- 接码重试策略与运行时覆盖层（`tests/test_sms_retry_policy.py`、`tests/test_sms_runtime_overlay.py`）
-- Getatext 接入、账号导入与多代理池额度查询（`tests/test_getatext_and_import.py`、`tests/test_codex_quota.py`）
-- WebUI 接口鉴权、日志脱敏、统计解析与凭证导出（`tests/test_webapp.py`）
-- “不包含注册入口”运行边界校验（`tests/test_no_registration_boundary.py`）
+测试套件共 **113 项核心用例**，完整覆盖：
+- `ETag / 304` 内存缓存、`/api/status` 轻量轮询、`/api/accounts` 服务端真分页与搜索
+- 日志增量解析缓存与成本看板指标（`today_cost` / `cost_per_verified`）
+- 内置两跳链式代理转发启动/停止与多格式代理标准化
+- 409 自动退化 CloakBrowser 兜底、单槽并发限制与 Getatext 缺货无缝回退 HeroSMS
+- 限流冷却自动重跑调度、凭证导出、日志脱敏与「无注册入口」安全边界
 
-## 上游说明
+---
 
-项目内置了 [`myfanhua/turb-gpt-free-register`](https://github.com/myfanhua/turb-gpt-free-register) 在提交 `9e00a7b0a8cf9e77edc265c1883f68f1a321b2da` 的运行快照及上游许可证。
+## 🔒 数据安全与合规声明
 
-本项目只调用 `core.codex_oauth.run_codex_oauth()`，不会调用账号注册入口。vendor 快照为保持上游导入兼容性保留了部分未使用模块，但这些模块没有接入本项目的 WebUI、任务调度或启动入口。具体信息参见 [`vendor/turb-gpt-free-register/UPSTREAM.md`](vendor/turb-gpt-free-register/UPSTREAM.md)。
+以下本地敏感数据均已通过 `.gitignore` 严格排除，**请勿提交到任何公开仓库**：
 
-## 免责声明
+```text
+.env                         # API Key、管理密码、代理池配置
+data/mailboxes.json          # 账号登录素材
+data/proxy-chain.json        # 链式代理上游账号与密码
+data/codex_accounts/         # Codex OAuth 凭证
+logs/                        # 运行与 OAuth 日志
+```
 
-本项目是非官方工具，与 OpenAI、ChatGPT、Codex、HeroSMS 或 Getatext 不存在隶属、授权或背书关系。使用者应对账号权限、服务费用、数据安全及使用行为承担全部责任。
+### 上游与免责声明
+- 本项目内置了 [`myfanhua/turb-gpt-free-register`](https://github.com/myfanhua/turb-gpt-free-register)（`9e00a7b0a8cf9e77edc265c1883f68f1a321b2da`）的 OAuth 运行时快照，仅调用 `core.codex_oauth.run_codex_oauth()`，未接入任何注册入口（详见 [`UPSTREAM.md`](vendor/turb-gpt-free-register/UPSTREAM.md)）。
+- 本项目为非官方开源工具，与 OpenAI、ChatGPT、Codex、HeroSMS 或 Getatext 无任何隶属或背书关系。使用者需自行承担账号授权、费用及合规责任。
