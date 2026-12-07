@@ -667,6 +667,17 @@ class CodexJobManager:
         if any(
             value in text
             for value in (
+                "proxyerror",
+                "proxy connect aborted",
+                "curl: (56)",
+                "curl: (7)",
+                "bad gateway",
+            )
+        ):
+            return "transient_network", True, 30
+        if any(
+            value in text
+            for value in (
                 "tls",
                 "sslerror",
                 "ssl connect",
@@ -674,7 +685,6 @@ class CodexJobManager:
                 "timeout",
                 "connection reset",
                 "connection aborted",
-                "proxyerror",
                 "temporary failure",
                 "curl: (28)",
                 "curl: (35)",

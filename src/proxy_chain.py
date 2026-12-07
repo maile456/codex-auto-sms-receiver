@@ -184,7 +184,8 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
 async def _handle_client(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
-    hop: tuple[str, int, str] | None,
+    hops: list[tuple[str, int, str] | None],
+    hop_offset: int,
     upstream: tuple[str, int, str],
 ) -> None:
     try:
@@ -193,25 +194,58 @@ async def _handle_client(
         client_writer.close()
         return
 
+    up_reader: asyncio.StreamReader | None = None
     up_writer: asyncio.StreamWriter | None = None
     try:
         first_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
         method, _, rest = first_line.partition(" ")
         target = rest.split(" ")[0]
-
-        if hop is not None:
-            up_reader, up_writer = await _open_through_hop(hop, f"{upstream[0]}:{upstream[1]}")
-        else:
-            up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(upstream[0], upstream[1]),
-                timeout=20,
-            )
-
-        if method.upper() == "CONNECT":
+        is_connect = method.upper() == "CONNECT"
+        connect_target = ""
+        if is_connect:
             host, _, port = target.rpartition(":")
             if not host:
                 host, port = target, "443"
-            await _handshake_upstream(up_reader, up_writer, f"{host}:{port}", upstream[2])
+            connect_target = f"{host}:{port}"
+
+        hop_pool = hops or [None]
+        max_attempts = min(3, max(2, len(hop_pool)))
+        last_exc: Exception | None = None
+        for attempt_idx in range(max_attempts):
+            hop = hop_pool[(hop_offset + attempt_idx) % len(hop_pool)]
+            cand_writer: asyncio.StreamWriter | None = None
+            try:
+                if hop is not None:
+                    cand_reader, cand_writer = await _open_through_hop(
+                        hop, f"{upstream[0]}:{upstream[1]}"
+                    )
+                else:
+                    cand_reader, cand_writer = await asyncio.wait_for(
+                        asyncio.open_connection(upstream[0], upstream[1]),
+                        timeout=20,
+                    )
+
+                if is_connect:
+                    await _handshake_upstream(
+                        cand_reader, cand_writer, connect_target, upstream[2]
+                    )
+                up_reader, up_writer = cand_reader, cand_writer
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if cand_writer is not None:
+                    try:
+                        cand_writer.close()
+                    except Exception:
+                        pass
+                if attempt_idx + 1 < max_attempts:
+                    await asyncio.sleep(0.4)
+
+        if last_exc is not None or up_reader is None or up_writer is None:
+            raise last_exc or ConnectionError("all proxy chain hops failed")
+
+        if is_connect:
             client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await client_writer.drain()
         else:
@@ -370,11 +404,10 @@ class ProxyChainManager:
                 try:
                     for idx, upstream_url in enumerate(upstreams):
                         port = base_port + idx
-                        hop = hop_specs[idx % len(hop_specs)]
                         upstream = _split_upstream(upstream_url)
 
-                        def make_handler(h=hop, u=upstream):
-                            return lambda r, w: _handle_client(r, w, h, u)
+                        def make_handler(h_list=hop_specs, h_idx=idx, u=upstream):
+                            return lambda r, w: _handle_client(r, w, h_list, h_idx, u)
 
                         srv = await asyncio.start_server(make_handler(), "127.0.0.1", port)
                         bound_servers.append(srv)
