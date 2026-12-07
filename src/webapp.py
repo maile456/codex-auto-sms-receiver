@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import hmac
 import ipaddress
 import io
@@ -10,6 +11,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -424,27 +426,114 @@ def create_app(
     def health():
         return jsonify({"ok": True, "service": "codex-auto-sms-receiver"})
 
+    _cooldown_lock = threading.RLock()
+    _cooldown_timers: dict[str, tuple[threading.Timer, float]] = {}
+
+    def _cooldown_snapshot() -> dict[str, int]:
+        now = time.time()
+        with _cooldown_lock:
+            result: dict[str, int] = {}
+            for aid, (_timer, run_at) in list(_cooldown_timers.items()):
+                rem = int(round(run_at - now))
+                if rem > 0:
+                    result[aid] = rem
+                else:
+                    _cooldown_timers.pop(aid, None)
+            return result
+
+    def _schedule_cooldown_retry(account_id: str, delay_seconds: int) -> int:
+        delay = max(30, min(7200, int(delay_seconds)))
+        run_at = time.time() + delay
+
+        def _fire() -> None:
+            with _cooldown_lock:
+                _cooldown_timers.pop(account_id, None)
+            try:
+                codex_manager.start_job(account_id)
+            except Exception:
+                pass
+
+        with _cooldown_lock:
+            existing = _cooldown_timers.pop(account_id, None)
+            if existing is not None:
+                try:
+                    existing[0].cancel()
+                except Exception:
+                    pass
+            timer = threading.Timer(delay, _fire)
+            timer.daemon = True
+            _cooldown_timers[account_id] = (timer, run_at)
+            timer.start()
+        return delay
+
     @app.get("/")
     def index():
-        return render_template("index.html")
+        html = render_template("index.html")
+        etag = f'W/"{hashlib.sha256(html.encode("utf-8")).hexdigest()[:16]}"'
+        if request.headers.get("If-None-Match") == etag:
+            resp = app.make_response(("", 304))
+            resp.headers["ETag"] = etag
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+        resp = app.make_response(html)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     @app.get("/api/overview")
     def overview():
         jobs = codex_manager.list_jobs()
-        return jsonify(
-            {
-                "ok": True,
-                "browser_available": bool(settings.browser_executable),
-                "browser_executable": str(settings.browser_executable or ""),
-                "accounts": _account_rows(jobs),
-                "codex": codex_manager.availability(),
-                "runtime_config": codex_manager.runtime_config(),
-                "codex_jobs": [
-                    safe for job in jobs if (safe := _safe_recent_task(job)) is not None
-                ],
-                "pipeline": _pipeline_overview(),
-            }
-        )
+        payload = {
+            "ok": True,
+            "browser_available": bool(settings.browser_executable),
+            "browser_executable": str(settings.browser_executable or ""),
+            "accounts": _account_rows(jobs),
+            "codex": codex_manager.availability(),
+            "runtime_config": codex_manager.runtime_config(),
+            "codex_jobs": [
+                safe for job in jobs if (safe := _safe_recent_task(job)) is not None
+            ],
+            "pipeline": _pipeline_overview(),
+            "cooldown_retries": _cooldown_snapshot(),
+        }
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        etag = f'W/"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]}"'
+        if request.headers.get("If-None-Match") == etag:
+            resp = app.make_response(("", 304))
+            resp.headers["ETag"] = etag
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+        resp = app.response_class(body, status=200, mimetype="application/json")
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    @app.post("/api/accounts/<account_id>/cooldown-retry")
+    def schedule_account_cooldown_retry(account_id: str):
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "仅允许在已鉴权或本机 WebUI 调度冷却重跑"}), 403
+        if mailbox_store.get_secret(account_id=account_id) is None:
+            return jsonify({"ok": False, "error": "账号不存在"}), 404
+        data = request.get_json(silent=True) or {}
+        try:
+            delay_seconds = int(data.get("delay_seconds", 900) if isinstance(data, dict) else 900)
+        except (TypeError, ValueError):
+            delay_seconds = 900
+        scheduled = _schedule_cooldown_retry(account_id, delay_seconds)
+        return jsonify({"ok": True, "account_id": account_id, "delay_seconds": scheduled})
+
+    @app.delete("/api/accounts/<account_id>/cooldown-retry")
+    def cancel_account_cooldown_retry(account_id: str):
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "仅允许在已鉴权或本机 WebUI 取消冷却重跑"}), 403
+        with _cooldown_lock:
+            existing = _cooldown_timers.pop(account_id, None)
+            if existing is not None:
+                try:
+                    existing[0].cancel()
+                except Exception:
+                    pass
+        return jsonify({"ok": True, "account_id": account_id})
 
     @app.post("/api/accounts/import")
     def import_accounts():

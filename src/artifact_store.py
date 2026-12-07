@@ -1397,7 +1397,7 @@ class ArtifactStore:
     def sms_statistics(self) -> dict[str, Any]:
         """Return Hero SMS statistics, recomputing only after a log changes."""
 
-        candidates: list[tuple[Path, str, int]] = []
+        candidates: list[tuple[Path, str, int, int]] = []
         cache_parts: list[tuple[str, int, int]] = []
         for path, relative in self._files(self.log_dir, "*.log", recursive=True):
             if not path.name.lower().startswith("codex-"):
@@ -1410,7 +1410,7 @@ class ArtifactStore:
                 stat = path.stat()
             except OSError:
                 continue
-            candidates.append((path, relative, int(stat.st_size)))
+            candidates.append((path, relative, int(stat.st_mtime_ns), int(stat.st_size)))
             cache_parts.append((str(path), int(stat.st_mtime_ns), int(stat.st_size)))
         cache_key = tuple(sorted(cache_parts))
 
@@ -1426,27 +1426,41 @@ class ArtifactStore:
             return result
 
     def _build_sms_statistics(
-        self, candidates: Iterable[tuple[Path, str, int]]
+        self, candidates: Iterable[tuple[Path, str, int, int]]
     ) -> dict[str, Any]:
-        """Build redacted Hero SMS statistics from a stable file snapshot."""
+        """Build redacted Hero SMS statistics using per-file incremental parse cache."""
 
+        file_cache: dict[str, tuple[int, int, list[dict[str, Any]], int]] = getattr(
+            self, "_sms_log_file_cache", {}
+        )
+        seen_keys: set[str] = set()
         records: list[dict[str, Any]] = []
         cancel_errors = 0
         logs_scanned = 0
         logs_skipped = 0
-        for path, relative, size in candidates:
-            try:
-                if size > _MAX_VIEW_LOG_BYTES:
-                    logs_skipped += 1
-                    continue
-                content = _read_log_text(path)
-            except OSError:
+        for path, relative, mtime_ns, size in candidates:
+            key = str(path)
+            seen_keys.add(key)
+            if size > _MAX_VIEW_LOG_BYTES:
                 logs_skipped += 1
                 continue
-            parsed, parsed_cancel_errors = _parse_sms_log(content, relative=relative)
+            cached = file_cache.get(key)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                parsed, parsed_cancel_errors = cached[2], cached[3]
+            else:
+                try:
+                    content = _read_log_text(path)
+                except OSError:
+                    logs_skipped += 1
+                    continue
+                parsed, parsed_cancel_errors = _parse_sms_log(content, relative=relative)
+                file_cache[key] = (mtime_ns, size, parsed, parsed_cancel_errors)
             records.extend(parsed)
             cancel_errors += parsed_cancel_errors
             logs_scanned += 1
+        for stale_key in [k for k in file_cache if k not in seen_keys]:
+            file_cache.pop(stale_key, None)
+        self._sms_log_file_cache = file_cache
 
         acquired = len(records)
         sms_sent = sum(1 for item in records if item["sms_sent"])
@@ -1457,6 +1471,28 @@ class ArtifactStore:
         priced = [item["_price_decimal"] for item in records if item["_price_decimal"] is not None]
         quoted_total = sum(priced, Decimal("0"))
         quoted_average = quoted_total / Decimal(len(priced)) if priced else Decimal("0")
+        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        today_verified_records = [
+            item
+            for item in records
+            if item["verified"] and str(item.get("acquired_at") or "").startswith(today_prefix)
+        ]
+        today_priced = [
+            item["_price_decimal"]
+            for item in today_verified_records
+            if item["_price_decimal"] is not None
+        ]
+        today_cost = sum(today_priced, Decimal("0"))
+        verified_priced = [
+            item["_price_decimal"]
+            for item in records
+            if item["verified"] and item["_price_decimal"] is not None
+        ]
+        cost_per_verified = (
+            sum(verified_priced, Decimal("0")) / Decimal(len(verified_priced))
+            if verified_priced
+            else quoted_average
+        )
 
         country_rows: dict[int, dict[str, Any]] = {}
         for record in records:
@@ -1539,6 +1575,9 @@ class ArtifactStore:
                 "priced_numbers": len(priced),
                 "quoted_total": _decimal_text(quoted_total),
                 "quoted_average": _decimal_text(quoted_average),
+                "today_cost": _decimal_text(today_cost),
+                "today_verified": len(today_verified_records),
+                "cost_per_verified": _decimal_text(cost_per_verified),
                 "cancel_errors": cancel_errors,
             },
             "countries": countries,
