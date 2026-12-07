@@ -123,18 +123,21 @@ def _ensure_upstream_imports(settings: Settings, *, force_sms_provider: str = ""
         force_sms_provider or os.getenv("CODEX_FORCE_SMS_PROVIDER", "") or ""
     ).strip().lower()
     if override == "hero":
-        fb_country = str(os.getenv("SMS_FALLBACK_HERO_COUNTRY", "54") or "54").strip()
-        fb_max_price = str(os.getenv("SMS_FALLBACK_HERO_MAX_PRICE", "0.13") or "0.13").strip()
+        existing_countries = str(os.getenv("HERO_SMS_COUNTRIES", "") or "").strip()
+        existing_max_price = str(os.getenv("HERO_SMS_MAX_PRICE", "") or "").strip()
+        fb_countries = existing_countries or str(os.getenv("SMS_FALLBACK_HERO_COUNTRY", "56,52") or "56,52").strip()
+        fb_primary = fb_countries.split(",")[0].strip() or "56"
+        fb_max_price = existing_max_price or str(os.getenv("SMS_FALLBACK_HERO_MAX_PRICE", "0.13") or "0.13").strip()
         os.environ["SMS_PROVIDER"] = "hero"
         os.environ["SMS_SERVICE"] = "dr"
-        os.environ["HERO_SMS_COUNTRIES"] = fb_country
-        os.environ["HERO_SMS_COUNTRY"] = fb_country
+        os.environ["HERO_SMS_COUNTRIES"] = fb_countries
+        os.environ["HERO_SMS_COUNTRY"] = fb_primary
         os.environ["HERO_SMS_MAX_PRICE"] = fb_max_price
         for attr, val in (
             ("SMS_PROVIDER", "hero"),
             ("SMS_SERVICE", "dr"),
-            ("HERO_SMS_COUNTRIES", fb_country),
-            ("HERO_SMS_COUNTRY", fb_country),
+            ("HERO_SMS_COUNTRIES", fb_countries),
+            ("HERO_SMS_COUNTRY", fb_primary),
             ("HERO_SMS_MAX_PRICE", fb_max_price),
         ):
             if hasattr(upstream_config, attr):
