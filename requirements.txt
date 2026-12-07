@@ -6,3 +6,4 @@ pyotp>=2.9
 pycryptodome>=3.23
 cryptography>=41
 requests>=2.31
+waitress>=3.0

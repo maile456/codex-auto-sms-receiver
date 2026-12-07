@@ -707,20 +707,64 @@ def _auth_session_payload(session: BrowserSession) -> dict:
     return _decode_jwt_segment(str(raw).split(".")[0])
 
 
+def _totp_factor_ids(page_payload: dict) -> list[str]:
+    """Return TOTP factor ids in the order the server listed them."""
+
+    ids: list[str] = []
+    for item in page_payload.get("factors") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("factor_type") or item.get("type") or "").lower() != "totp":
+            continue
+        factor_id = str(item.get("id") or item.get("factor_id") or "").strip()
+        if factor_id and factor_id not in ids:
+            ids.append(factor_id)
+    return ids
+
+
 def _extract_totp_factor_id(*payloads: dict) -> str:
-    """Find the server-issued TOTP factor id in password/session payloads."""
-    pending = [payload for payload in payloads if isinstance(payload, (dict, list))]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, dict):
-            factor_type = str(value.get("factor_type") or value.get("type") or "").lower()
-            if factor_type == "totp":
-                factor_id = str(value.get("factor_id") or value.get("id") or "").strip()
-                if factor_id:
-                    return factor_id
-            pending.extend(item for item in value.values() if isinstance(item, (dict, list)))
-        elif isinstance(value, list):
-            pending.extend(item for item in value if isinstance(item, (dict, list)))
+    """Find the server-chosen TOTP factor id in password/session payloads.
+
+    An account can hold more than one authenticator factor.  The MFA challenge
+    page names the factor it is asking for in ``page.payload.factor_id``; a valid
+    code submitted against another factor id is answered with ``incorrect_code``.
+    So the designated factor always wins, and only a payload without one falls
+    back to the order the server listed.
+    """
+
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        page = payload.get("page")
+        if not isinstance(page, dict):
+            continue
+        page_payload = page.get("payload")
+        if not isinstance(page_payload, dict):
+            continue
+        designated = str(page_payload.get("factor_id") or "").strip()
+        if designated:
+            return designated
+        ids = _totp_factor_ids(page_payload)
+        if ids:
+            return ids[0]
+
+    for payload in payloads:
+        if not isinstance(payload, (dict, list)):
+            continue
+        pending = [payload]
+        index = 0
+        while index < len(pending):
+            value = pending[index]
+            index += 1
+            if isinstance(value, dict):
+                factor_type = str(value.get("factor_type") or value.get("type") or "").lower()
+                if factor_type == "totp":
+                    factor_id = str(value.get("factor_id") or value.get("id") or "").strip()
+                    if factor_id:
+                        return factor_id
+                pending.extend(item for item in value.values() if isinstance(item, (dict, list)))
+            elif isinstance(value, list):
+                pending.extend(item for item in value if isinstance(item, (dict, list)))
     return ""
 
 
@@ -946,13 +990,26 @@ def _submit_mfa_totp(session: BrowserSession, code: str, factor_id: str) -> dict
     normalized_factor_id = str(factor_id or "").strip()
     if not normalized_factor_id:
         raise ValueError("[Codex] 登录会话缺少 TOTP factor id")
+    # 真实浏览器在提交验证码之前会先 issue_challenge（不带 sentinel）。
+    # 少了这一步，服务端会把 MFA 之后的会话判成 invalid_state：页面显示 add_phone，
+    # 但 add-phone/send 一律 409，任何号码都救不回来。补上后 MFA 直接走 external_url。
+    try:
+        issue = _post_json(
+            session,
+            "https://auth.openai.com/api/accounts/mfa/issue_challenge",
+            {"id": normalized_factor_id, "type": "totp", "force_fresh_challenge": False},
+            referer="https://auth.openai.com/",
+        )
+        logger.debug("[Codex] mfa/issue_challenge status=%s", issue.status_code)
+    except Exception as exc:  # 老版本接口/网络抖动时不影响主流程
+        logger.debug("[Codex] mfa/issue_challenge 忽略异常 %s", type(exc).__name__)
     sentinel_resp = request_sentinel_token(session, "mfa_verify")
     sentinel_header, so_header = build_sentinel_header(session, sentinel_resp, "mfa_verify")
     resp = _post_json(
         session,
         "https://auth.openai.com/api/accounts/mfa/verify",
         {"id": normalized_factor_id, "type": "totp", "code": normalized},
-        referer="https://auth.openai.com/mfa",
+        referer="https://auth.openai.com/",
         sentinel_header=sentinel_header,
         so_header=so_header,
     )
@@ -1028,7 +1085,7 @@ def _sleep_before_phone_retry(attempt: int, max_retries: int, *, prefix: str = "
     time.sleep(seconds)
 
 
-def _do_phone_verification(session: BrowserSession) -> None:
+def _do_phone_verification(session: BrowserSession) -> dict:
     """
     用接码平台拿号 → add-phone/send 发短信 → 收码 → phone-otp/validate。
     一个号收不到码或被 OpenAI 拒就取消换号，最多 SMS_MAX_RETRIES 次（热加载）。
@@ -1108,7 +1165,7 @@ def _do_phone_verification(session: BrowserSession) -> None:
                 # 成功
                 sms_provider.complete(activation_id, http)
                 logger.info("[Codex] 手机号验证通过")
-                return
+                return _resp_json(val_resp)
 
             except sms_provider.SmsNoBalanceError:
                 # 余额不足，重试无意义，直接抛
@@ -1137,8 +1194,20 @@ def _get_workspace_id(session: BrowserSession) -> str:
     """
     从 oai-client-auth-session cookie 解出 workspaces[0].id。
     cookie 形如 base64payload.sig.sig，取第一段 base64 解码后的 JSON。
+
+    手机验证通过后服务端会轮换/清除该 cookie，此时退回使用校验响应体里
+    随附的 oai-client-auth-session（同一份数据），否则只能报错。
     """
+    hint_payload = getattr(session, "codex_auth_next_payload", None)
     payload = _auth_session_payload(session)
+    if not payload and isinstance(hint_payload, dict):
+        raw = hint_payload.get("oai-client-auth-session")
+        if isinstance(raw, dict):
+            payload = raw
+        elif isinstance(raw, str) and raw:
+            payload = _decode_jwt_segment(raw.split(".")[0])
+        if payload:
+            logger.info("[Codex] 复用手机验证响应中的 auth session")
     if not payload:
         raise RuntimeError("[Codex] 找不到 oai-client-auth-session cookie，无法取 workspace_id")
     workspaces = payload.get("workspaces") or []
@@ -1155,7 +1224,37 @@ def _select_workspace_and_get_callback(session: BrowserSession, state: str) -> s
     """
     POST workspace/select，然后跟随后续重定向/响应里的 URL 直到命中 localhost:1455 callback。
     返回完整 callback URL（含 code）。
+
+    hint_payload 是手机验证接口的响应：它常直接给出下一步 URL，此时不需要
+    workspace_id，直接跟随即可。
     """
+    hint = getattr(session, "codex_auth_next_payload", None)
+    if not isinstance(hint, dict):
+        hint = {}
+    hint_candidates: list[str] = []
+    for key in ("continue_url", "redirect_url", "url", "next", "location"):
+        candidate = hint.get(key)
+        if isinstance(candidate, str) and candidate.startswith("http"):
+            hint_candidates.append(candidate)
+    hint_page = hint.get("page")
+    if isinstance(hint_page, dict):
+        hint_page_payload = hint_page.get("payload")
+        if isinstance(hint_page_payload, dict):
+            nested = hint_page_payload.get("url")
+            if isinstance(nested, str) and nested.startswith("http"):
+                hint_candidates.append(nested)
+    for candidate in hint_candidates:
+        if "chatgpt.com" in candidate and "codex" not in candidate:
+            continue
+        target_url = candidate
+        if target_url.startswith("https://chatgpt.com"):
+            target_url = target_url.replace("https://chatgpt.com", "https://auth.openai.com", 1)
+        logger.info("[Codex] 使用授权响应里的下一跳: %s", target_url.split("?")[0])
+        try:
+            return _follow_until_callback(session, target_url, state)
+        except RuntimeError as exc:
+            logger.warning("[Codex] 跟随后失败，回退 workspace/select: %s", str(exc)[:160])
+
     wid = _get_workspace_id(session)
     resp = _post_json(
         session,
@@ -1518,6 +1617,8 @@ def run_codex_oauth(
                     otp_provider=otp_provider,
                     proxy=proxy,
                     force=True,
+                    password=password,
+                    totp_provider=totp_provider,
                     existing_driver=driver,
                     existing_opened=opened,
                     reuse_existing_profile=True,
@@ -1579,6 +1680,8 @@ def run_codex_oauth(
         email_flow = _submit_email(session, email)
         human_delay("form")
 
+        next_page_type = ""
+        auth_next_payload: dict = {}
         if password_totp_login:
             password_payload = _submit_password(session, str(password))
             human_delay("api")
@@ -1586,7 +1689,9 @@ def run_codex_oauth(
             if not factor_id:
                 raise RuntimeError("[Codex] 密码验证成功，但登录会话没有返回 TOTP factor id")
             totp_code = str(totp_provider() or "").strip()
-            _submit_mfa_totp(session, totp_code, factor_id)
+            mfa_payload = _submit_mfa_totp(session, totp_code, factor_id)
+            next_page_type = _flow_page_type(mfa_payload)
+            auth_next_payload = mfa_payload
             human_delay("api")
         else:
             passwordless_email_otp = _is_login_password_flow(email_flow)
@@ -1654,13 +1759,25 @@ def run_codex_oauth(
 
         # 5. 首次授权需要手机号验证；旧 refresh_token 已失效后的
         # 重新登录只更新 OAuth 凭证，保留账号原有手机验证状态，不重复接码。
+        phone_payload: dict = {}
         if skip_phone_verification:
             logger.info("[Codex] 重新登录刷新凭证：跳过重复手机号验证")
+        elif next_page_type and next_page_type != "add_phone":
+            logger.info(
+                "[Codex] 当前会话下一步是 %s，服务端未要求手机号，跳过接码",
+                next_page_type,
+            )
         else:
-            _do_phone_verification(session)
+            phone_payload = _do_phone_verification(session)
+            if phone_payload:
+                auth_next_payload = phone_payload
             human_delay("post_auth")
 
         # 6. 选 workspace → 拿 callback code
+        if auth_next_payload:
+            # 手机验证 / MFA 响应里带着下一步 URL 与 auth session，存在 session 上
+            # 供后续步骤读取；不改动这两个函数的签名，保持旧调用方式可用。
+            session.codex_auth_next_payload = auth_next_payload
         callback_url = _select_workspace_and_get_callback(session, state)
         code = _extract_code(callback_url, state)
         logger.info(f"[Codex] 已拿到 authorization code：{code[:24]}...")

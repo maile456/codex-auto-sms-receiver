@@ -156,6 +156,11 @@ class SmsConfigStore:
         "HERO_SMS_PREFERRED_PRICE",
         "HERO_SMS_ACQUIRE_PRIORITY",
         "HERO_SMS_REUSE_ENABLED",
+        # Getatext settings & proxy.
+        "GETATEXT_API_KEY",
+        "GETATEXT_SERVICE",
+        "GETATEXT_MAX_PRICE",
+        "PROXY_POOL",
     }
 
     def __init__(self, env_path: Path):
@@ -199,8 +204,13 @@ class SmsConfigStore:
         if acquire_priority not in {"country", "price", "price_high"}:
             acquire_priority = "country"
         configured = bool(values["HERO_SMS_API_KEY"].strip())
+        getatext_configured = bool(values["GETATEXT_API_KEY"].strip())
+        active_provider = values["SMS_PROVIDER"].strip().lower()
+        if active_provider not in {"hero", "getatext"}:
+            active_provider = "hero"
+        getatext_max_price = stored_price("GETATEXT_MAX_PRICE", label="Getatext 价格上限") or "0.20"
         return {
-            "provider": "hero",
+            "provider": active_provider,
             "country": countries[0] if countries else "",
             "countries": countries,
             "service": "dr",
@@ -217,29 +227,35 @@ class SmsConfigStore:
             ),
             "email_otp_attempts": _stored_integer(values["GENERIC_API_OTP_ATTEMPTS"], 1),
             "credential_configured": configured,
-            # Kept as a one-item object for older local UI/API consumers.
-            "credentials_configured": {"hero": configured},
+            "getatext_service": values["GETATEXT_SERVICE"].strip() or "chatgpt",
+            "getatext_max_price": getatext_max_price,
+            "getatext_credential_configured": getatext_configured,
+            "proxy_pool": values["PROXY_POOL"].strip(),
+            "credentials_configured": {
+                "hero": configured,
+            },
         }
 
     def reveal_credential(self, provider: str = "hero") -> str:
         requested = _single_line(provider or "hero", field="短信平台", max_length=20).lower()
-        if requested != "hero":
-            raise ValueError("本项目仅支持 Hero SMS")
+        if requested not in {"hero", "getatext"}:
+            raise ValueError("短信平台仅支持 hero 或 getatext")
         with self._lock:
-            return self._values()["HERO_SMS_API_KEY"].strip()
+            key = "GETATEXT_API_KEY" if requested == "getatext" else "HERO_SMS_API_KEY"
+            return self._values()[key].strip()
 
     def save(self, payload: Mapping) -> dict:
         requested_provider = _single_line(
             payload.get("provider", "hero"),
             field="短信平台",
             max_length=20,
-        ).lower()
-        if requested_provider not in {"", "hero"}:
-            raise ValueError("本项目仅支持 Hero SMS")
+        ).lower() or "hero"
+        if requested_provider not in {"hero", "getatext"}:
+            raise ValueError("短信平台仅支持 Hero SMS 或 Getatext")
         if "provider_order" in payload:
             providers = {str(item or "").strip().lower() for item in _sequence(payload.get("provider_order"))}
-            if providers - {"", "hero"}:
-                raise ValueError("本项目不支持服务商回退，仅支持 Hero SMS")
+            if providers - {"", "hero", "getatext"}:
+                raise ValueError("本项目不支持其他服务商回退")
 
         with self._lock:
             current = self._values()
@@ -261,11 +277,11 @@ class SmsConfigStore:
             countries = normalize_hero_countries([first, *current_countries[1:]])
         else:
             countries = current_countries
-        if not countries:
+        if requested_provider == "hero" and not countries:
             raise ValueError("Hero SMS 至少需要选择 1 个国家")
 
         service = _single_line(payload.get("service", "dr"), field="服务代码", max_length=64).lower()
-        if service not in {"", "dr", "openai", "chatgpt"}:
+        if requested_provider == "hero" and service not in {"", "dr", "openai", "chatgpt"}:
             raise ValueError("Hero SMS 服务已固定为 OpenAI（dr）")
 
         min_price = normalize_price(
@@ -298,11 +314,26 @@ class SmsConfigStore:
             payload.get("reuse_enabled", _stored_boolean(current["HERO_SMS_REUSE_ENABLED"], False)),
             field="号码复用",
         )
+        getatext_service = (
+            _single_line(
+                payload.get("getatext_service", current["GETATEXT_SERVICE"] or "chatgpt"),
+                field="Getatext 服务代码",
+                max_length=64,
+            ).lower()
+            or "chatgpt"
+        )
+        getatext_max_price = (
+            normalize_price(
+                payload.get("getatext_max_price", current["GETATEXT_MAX_PRICE"] or "0.20"),
+                field="Getatext 价格上限",
+            )
+            or "0.20"
+        )
 
         updates = {
-            "SMS_PROVIDER": "hero",
-            "SMS_COUNTRY": countries[0],
-            "SMS_SERVICE": "dr",
+            "SMS_PROVIDER": requested_provider,
+            "SMS_COUNTRY": countries[0] if countries else (current_country or "33"),
+            "SMS_SERVICE": getatext_service if requested_provider == "getatext" else "dr",
             "SMS_MAX_PRICE": max_price,
             "SMS_MAX_RETRIES": _integer(
                 payload.get("max_retries", current["SMS_MAX_RETRIES"] or 10),
@@ -343,18 +374,31 @@ class SmsConfigStore:
                 minimum=1,
                 maximum=5,
             ),
-            "HERO_SMS_COUNTRIES": ",".join(countries),
+            "HERO_SMS_COUNTRIES": ",".join(countries) if countries else (current["HERO_SMS_COUNTRIES"] or "33"),
             "HERO_SMS_MIN_PRICE": min_price,
             "HERO_SMS_MAX_PRICE": max_price,
             "HERO_SMS_PREFERRED_PRICE": preferred_price,
             "HERO_SMS_ACQUIRE_PRIORITY": acquire_priority,
             "HERO_SMS_REUSE_ENABLED": "true" if reuse_enabled else "false",
+            "GETATEXT_SERVICE": getatext_service,
+            "GETATEXT_MAX_PRICE": getatext_max_price,
         }
+        if "proxy_pool" in payload:
+            updates["PROXY_POOL"] = _single_line(
+                payload.get("proxy_pool"), field="代理地址", max_length=2048
+            )
         credential = _single_line(payload.get("credential"), field="Hero SMS API Key")
         if payload.get("clear_credential") is True:
             updates["HERO_SMS_API_KEY"] = ""
         elif credential:
             updates["HERO_SMS_API_KEY"] = credential
+        getatext_credential = _single_line(
+            payload.get("getatext_credential"), field="Getatext API Key"
+        )
+        if payload.get("clear_getatext_credential") is True:
+            updates["GETATEXT_API_KEY"] = ""
+        elif getatext_credential:
+            updates["GETATEXT_API_KEY"] = getatext_credential
 
         with self._lock:
             self._write(updates)

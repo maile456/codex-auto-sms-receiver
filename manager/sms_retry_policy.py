@@ -5,6 +5,7 @@ from enum import Enum
 
 
 class SmsFailure(str, Enum):
+    SESSION_INVALID = "session_invalid"
     FRAUD_GUARD = "fraud_guard"
     PHONE_RATE_LIMITED = "phone_rate_limited"
     NUMBER_IN_USE = "number_in_use"
@@ -31,6 +32,7 @@ class RetryDecision:
 
 
 _ATTEMPT_LIMITS = {
+    SmsFailure.SESSION_INVALID: 1,
     SmsFailure.FRAUD_GUARD: 1,
     SmsFailure.PHONE_RATE_LIMITED: 1,
     SmsFailure.NO_NUMBERS: 1,
@@ -45,6 +47,10 @@ _ATTEMPT_LIMITS = {
 }
 
 _MESSAGES = {
+    SmsFailure.SESSION_INVALID: (
+        "登录会话已失效：需人工登录该账号完成手机验证后重跑，停止当前账号任务",
+        "登录会话已失效：需人工登录该账号完成手机验证后重跑，停止当前账号任务",
+    ),
     SmsFailure.FRAUD_GUARD: (
         "风控熔断：停止当前账号任务",
         "风控熔断：停止当前账号任务",
@@ -98,6 +104,17 @@ def classify_send_failure(
     upstream_reason: str = "",
 ) -> SmsFailure | None:
     body = f"{text} {upstream_reason}".casefold()
+    if any(
+        marker in body
+        for marker in (
+            "invalid_state",
+            "sign-in session is no longer valid",
+            "session is no longer valid",
+            "please start over",
+        )
+    ):
+        # 会话状态机已作废：换号重试必然还是同一结果，只会白烧号码。
+        return SmsFailure.SESSION_INVALID
     if "fraud_guard" in body or "suspicious behavior" in body:
         return SmsFailure.FRAUD_GUARD
     if (
@@ -166,15 +183,22 @@ def decide_retry(
     occurrence: int,
     total_attempts: int,
     max_attempts: int,
+    attempt_limits: dict[SmsFailure, int] | None = None,
 ) -> RetryDecision:
     configured_limit = max(1, int(max_attempts))
-    reason_limit = _ATTEMPT_LIMITS[failure]
+    limits = attempt_limits if attempt_limits is not None else _ATTEMPT_LIMITS
+    reason_limit = max(1, int(limits.get(failure, _ATTEMPT_LIMITS[failure])))
+    effective_limit = min(reason_limit, configured_limit)
+    occ = max(1, int(occurrence))
     retry = (
-        max(1, int(occurrence)) < min(reason_limit, configured_limit)
+        occ < effective_limit
         and max(1, int(total_attempts)) < configured_limit
     )
     action = RetryAction.RETRY if retry else RetryAction.STOP
     retry_message, stop_message = _MESSAGES[failure]
+    if retry and reason_limit != _ATTEMPT_LIMITS[failure]:
+        prefix = retry_message.split("：", 1)[0]
+        retry_message = f"{prefix}：允许换号 {occ}/{max(1, effective_limit - 1)}"
     return RetryDecision(
         action=action,
         code=failure.value,

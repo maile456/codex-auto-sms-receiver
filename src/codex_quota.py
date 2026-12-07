@@ -2,14 +2,125 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import secrets
 import threading
 import base64
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 import requests
+from requests.adapters import HTTPAdapter
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_ENV_PROXY_CACHE: tuple[tuple[int, int] | None, tuple[str, ...]] = (None, ())
+_ENV_PROXY_LOCK = threading.Lock()
+
+
+def _parse_proxy_pool(raw: str) -> tuple[str, ...]:
+    text = str(raw or "").strip()
+    if not text:
+        return ()
+    if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+        text = text[1:-1].strip()
+    if not text:
+        return ()
+    items: list[str] = []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                items = [str(item).strip() for item in parsed if str(item).strip()]
+        except Exception:
+            items = []
+    if not items:
+        for line in text.splitlines():
+            for part in line.split(","):
+                cleaned = part.strip().strip('"').strip("'")
+                if cleaned:
+                    items.append(cleaned)
+    return tuple(item for item in items if "://" in item)
+
+
+def _load_proxy_pool() -> tuple[str, ...]:
+    global _ENV_PROXY_CACHE
+    env_path = _PROJECT_ROOT / ".env"
+    try:
+        stat = env_path.stat()
+        key: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    with _ENV_PROXY_LOCK:
+        cached_key, cached_pool = _ENV_PROXY_CACHE
+        if cached_key == key and key is not None:
+            if cached_pool:
+                return cached_pool
+        elif key is not None:
+            raw_pool = ""
+            try:
+                for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#") or "=" not in stripped:
+                        continue
+                    k, v = stripped.split("=", 1)
+                    if k.strip() == "PROXY_POOL":
+                        raw_pool = v.strip()
+                        break
+            except OSError:
+                raw_pool = ""
+            parsed = _parse_proxy_pool(raw_pool)
+            _ENV_PROXY_CACHE = (key, parsed)
+            if parsed:
+                return parsed
+    return _parse_proxy_pool(os.getenv("PROXY_POOL", ""))
+
+
+def _build_http_session() -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+_HTTP_SESSION = _build_http_session()
+
+
+def _http_request_with_proxy(method: str, *args: Any, **kwargs: Any):
+    fn = _HTTP_SESSION.get if method == "GET" else _HTTP_SESSION.post
+    if "proxies" in kwargs:
+        return fn(*args, **kwargs)
+    pool = _load_proxy_pool()
+    if not pool:
+        return fn(*args, **kwargs)
+    candidates = list(pool)
+    random.shuffle(candidates)
+    last_exc: Exception | None = None
+    for proxy in candidates[:2]:
+        try:
+            return fn(*args, proxies={"http": proxy, "https": proxy}, **kwargs)
+        except (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+    return fn(*args, **kwargs)
+
+
+def _http_get(*args: Any, **kwargs: Any):
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(*args, **kwargs)
+    return _http_request_with_proxy("GET", *args, **kwargs)
+
+
+def _http_post(*args: Any, **kwargs: Any):
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(*args, **kwargs)
+    return _http_request_with_proxy("POST", *args, **kwargs)
 
 
 USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -108,7 +219,7 @@ def refresh_codex_tokens(credential: Mapping, *, timeout: int = 20) -> dict[str,
     refresh_token = str(credential.get("refresh_token") or "").strip()
     if not refresh_token:
         raise ValueError("凭证缺少 refresh_token")
-    response = requests.post(
+    response = _http_post(
         TOKEN_URL,
         data={
             "grant_type": "refresh_token",
@@ -278,7 +389,7 @@ def query_codex_subscription(credential: Mapping, *, timeout: int = 20) -> dict:
     offset = datetime.now().astimezone().utcoffset()
     timezone_offset_min = -int((offset.total_seconds() if offset else 0) / 60)
     checked = _response_json(
-        requests.get(
+        _http_get(
             ACCOUNT_CHECK_URL,
             params={"timezone_offset_min": timezone_offset_min},
             headers=_chatgpt_headers(
@@ -295,7 +406,7 @@ def query_codex_subscription(credential: Mapping, *, timeout: int = 20) -> dict:
         if resolved_id:
             try:
                 payload = _response_json(
-                    requests.get(
+                    _http_get(
                         SUBSCRIPTIONS_URL,
                         params={"account_id": resolved_id},
                         headers=_chatgpt_headers(credential, "/backend-api/subscriptions"),
@@ -451,7 +562,7 @@ def query_codex_quota(credential: Mapping, *, timeout: int = 20) -> dict:
     }
     if account_id:
         headers["ChatGPT-Account-Id"] = account_id
-    response = requests.get(USAGE_URL, headers=headers, timeout=timeout)
+    response = _http_get(USAGE_URL, headers=headers, timeout=timeout)
     if response.status_code != 200:
         raise CodexHttpError("额度接口", response.status_code)
     try:
@@ -489,29 +600,50 @@ class CodexQuotaStore:
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / "codex-quota.json"
         self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int] | None = None
+        self._cache_rows: dict[str, dict] | None = None
 
-    def _read(self) -> dict[str, dict]:
-        if not self.path.is_file():
+    def _read(self, *, readonly: bool = False) -> dict[str, dict]:
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            self._cache_sig = None
+            self._cache_rows = None
             return {}
+        except OSError:
+            return {}
+        sig = (stat.st_mtime_ns, stat.st_size)
+        if self._cache_sig == sig and self._cache_rows is not None:
+            return deepcopy(self._cache_rows) if not readonly else dict(self._cache_rows)
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return value if isinstance(value, dict) else {}
+        rows = value if isinstance(value, dict) else {}
+        self._cache_sig = sig
+        self._cache_rows = rows
+        return deepcopy(rows) if not readonly else dict(rows)
 
     def _write(self, value: Mapping[str, Mapping]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.parent / f".{self.path.name}.{secrets.token_hex(8)}.tmp"
         with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2)
+            json.dump(value, handle, ensure_ascii=False, separators=(",", ":"))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, self.path)
+        try:
+            stat = self.path.stat()
+            self._cache_sig = (stat.st_mtime_ns, stat.st_size)
+            self._cache_rows = deepcopy(dict(value))
+        except OSError:
+            self._cache_sig = None
+            self._cache_rows = None
 
     def list(self) -> dict[str, dict]:
         with self._lock:
-            return self._read()
+            return deepcopy(self._read(readonly=True))
 
     def put(self, account_id: str, result: Mapping) -> dict:
         safe = {

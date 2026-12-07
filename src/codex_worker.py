@@ -40,6 +40,62 @@ def _safe_result(result: Any) -> dict[str, Any]:
     }
 
 
+_STAGE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("[预检]", "网络预检"),
+    ("启动 cloakbrowser", "启动真实浏览器"),
+    ("跟随 codex authorize url", "建立 OAuth 会话"),
+    ("已提交邮箱", "已提交邮箱"),
+    ("账号密码验证通过", "密码验证通过"),
+    ("密码已提交", "密码已提交"),
+    ("flow=mfa_verify", "2FA 验证中"),
+    ("已填写 totp 验证码", "已提交 2FA"),
+    ("邮箱 otp 收到", "已收邮箱验证码"),
+    ("acquired country=", "已获取手机号"),
+    ("已进入手机验证码页", "等待短信验证码"),
+    ("短信已发送", "等待短信验证码"),
+    ("手机 otp 收到", "校验短信验证码"),
+    ("收到验证码", "校验短信验证码"),
+    ("手机号验证通过", "手机号验证通过"),
+    ("手机 otp 提交后状态：callback", "手机号验证通过"),
+    ("已捕获 callback code", "获取 OAuth 凭证"),
+    ("换 token 成功", "获取 OAuth 凭证"),
+)
+
+
+class _StageForwardHandler(logging.Handler):
+    def __init__(self, result_queue, dispatch_id: str, job_id: str, worker_thread: str):
+        super().__init__(level=logging.INFO)
+        self._result_queue = result_queue
+        self._dispatch_id = dispatch_id
+        self._job_id = job_id
+        self._worker_thread = worker_thread
+        self._last_stage = ""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.threadName != self._worker_thread:
+            return
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return
+        lowered = msg.casefold()
+        for marker, stage in _STAGE_MARKERS:
+            if marker in lowered and stage != self._last_stage:
+                self._last_stage = stage
+                try:
+                    self._result_queue.put_nowait(
+                        {
+                            "kind": "stage",
+                            "dispatch_id": self._dispatch_id,
+                            "job_id": self._job_id,
+                            "stage": stage,
+                        }
+                    )
+                except Exception:
+                    pass
+                return
+
+
 def worker_main(settings, task_queue, result_queue) -> None:
     """Long-lived, single-task worker process isolating upstream module globals."""
 
@@ -64,7 +120,9 @@ def worker_main(settings, task_queue, result_queue) -> None:
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         worker_thread = threading.current_thread().name
         handler.addFilter(lambda record, name=worker_thread: record.threadName == name)
+        stage_handler = _StageForwardHandler(result_queue, dispatch_id, job_id, worker_thread)
         root_logger.addHandler(handler)
+        root_logger.addHandler(stage_handler)
         try:
             # Report ownership before entering upstream network code.  The
             # scheduler uses this PID to terminate only the worker whose
@@ -80,20 +138,35 @@ def worker_main(settings, task_queue, result_queue) -> None:
                 }
             )
             reauth = bool(task.get("reauth"))
+            force_sms_provider = str(task.get("force_sms_provider") or "").strip().lower()
+            force_driver = str(task.get("force_driver") or "").strip().lower()
             logging.getLogger(__name__).info(
-                "Pipeline worker start: source=%s attempt=%s reauth=%s",
+                "Pipeline worker start: source=%s attempt=%s reauth=%s driver_override=%s sms_override=%s",
                 mailbox.get("source"),
                 attempt,
                 reauth,
+                force_driver or "-",
+                force_sms_provider or "-",
             )
+            if force_sms_provider:
+                os.environ["CODEX_FORCE_SMS_PROVIDER"] = force_sms_provider
+            else:
+                os.environ.pop("CODEX_FORCE_SMS_PROVIDER", None)
+            if force_driver:
+                os.environ["CODEX_FORCE_DRIVER"] = force_driver
+            else:
+                os.environ.pop("CODEX_FORCE_DRIVER", None)
+            try:
+                codex_result = run_codex_only(settings, mailbox, reauth=reauth)
+            finally:
+                os.environ.pop("CODEX_FORCE_SMS_PROVIDER", None)
+                os.environ.pop("CODEX_FORCE_DRIVER", None)
             result_queue.put(
                 {
                     "dispatch_id": dispatch_id,
                     "job_id": job_id,
                     "attempt": attempt,
-                    "result": _safe_result(
-                        run_codex_only(settings, mailbox, reauth=reauth)
-                    ),
+                    "result": _safe_result(codex_result),
                 }
             )
         except Exception as exc:
@@ -108,6 +181,7 @@ def worker_main(settings, task_queue, result_queue) -> None:
                 }
             )
         finally:
+            root_logger.removeHandler(stage_handler)
             root_logger.removeHandler(handler)
             handler.close()
 

@@ -62,25 +62,46 @@ class MailboxStore:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / "mailboxes.json"
         self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int] | None = None
+        self._cache_records: dict[str, dict] | None = None
 
-    def _read(self) -> dict[str, dict]:
-        if not self.path.exists():
+    def _read(self, *, readonly: bool = False) -> dict[str, dict]:
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            self._cache_sig = None
+            self._cache_records = None
             return {}
+        except OSError as exc:
+            raise RuntimeError(f"无法读取邮箱素材: {exc}") from exc
+        sig = (stat.st_mtime_ns, stat.st_size)
+        if self._cache_sig == sig and self._cache_records is not None:
+            return self._cache_records if readonly else deepcopy(self._cache_records)
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"无法读取邮箱素材: {exc}") from exc
-        return value if isinstance(value, dict) else {}
+        records = value if isinstance(value, dict) else {}
+        self._cache_sig = sig
+        self._cache_records = records
+        return records if readonly else deepcopy(records)
 
     def _write(self, records: Mapping[str, Mapping]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         temporary = self.data_dir / f".{self.path.name}.{secrets.token_hex(8)}.tmp"
         with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(records, handle, ensure_ascii=False, indent=2)
+            json.dump(records, handle, ensure_ascii=False, separators=(",", ":"))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, self.path)
+        try:
+            stat = self.path.stat()
+            self._cache_sig = (stat.st_mtime_ns, stat.st_size)
+            self._cache_records = deepcopy(dict(records))
+        except OSError:
+            self._cache_sig = None
+            self._cache_records = None
 
     @staticmethod
     def _id(email: str) -> str:
@@ -123,7 +144,7 @@ class MailboxStore:
 
     def list_accounts(self) -> list[dict]:
         with self._lock:
-            records = self._read()
+            records = self._read(readonly=True)
             rows = [self._public(record) for record in records.values()]
         rows.sort(
             key=lambda item: str(
@@ -138,49 +159,109 @@ class MailboxStore:
 
     def get_secret(self, *, account_id: str | None = None, email: str | None = None) -> dict | None:
         with self._lock:
-            records = self._read()
+            records = self._read(readonly=True)
             if account_id:
                 record = records.get(str(account_id))
             else:
                 target = str(email or "").strip().casefold()
-                record = next(
-                    (item for item in records.values() if str(item.get("email") or "").casefold() == target),
-                    None,
-                )
+                record = records.get(self._id(target)) if target else None
+                if record is None or str(record.get("email") or "").strip().casefold() != target:
+                    record = next(
+                        (item for item in records.values() if str(item.get("email") or "").casefold() == target),
+                        None,
+                    )
             return deepcopy(record) if record else None
+
+    @staticmethod
+    def _detect_line(line: str) -> tuple[str, list[str]] | None:
+        """Auto-detect account import format for a single non-empty line."""
+        # 1) Outlook 4-field format: email----password----client_id----refresh_token
+        for sep in ("----", "===="):
+            if sep in line:
+                parts = [p.strip() for p in line.split(sep)]
+                if len(parts) >= 4 and "@" in parts[0] and parts[2] and parts[3]:
+                    return "outlook", parts
+        # 2) Password + 2FA TOTP 3-field format: email----pass----totp or email|pass|totp
+        for sep in ("----", "====", "|"):
+            first_sep = line.find(sep)
+            last_sep = line.rfind(sep)
+            if first_sep > 0 and last_sep > first_sep:
+                parts = [
+                    line[:first_sep].strip(),
+                    line[first_sep + len(sep):last_sep].strip(),
+                    line[last_sep + len(sep):].strip(),
+                ]
+                if "@" in parts[0] and all(parts):
+                    try:
+                        normalize_totp_secret(parts[2])
+                        return "password_totp", parts
+                    except ValueError:
+                        pass
+        # 3) 2-field URL / generic API format
+        for sep in ("----", "===="):
+            if sep in line:
+                parts = [p.strip() for p in line.split(sep, 1)]
+                if len(parts) == 2 and "@" in parts[0] and parts[1]:
+                    low = parts[1].casefold()
+                    if low.startswith(("http://", "https://")):
+                        return "code_url", parts
+                    return "generic_api", parts
+        return None
 
     def import_text(self, source: str, text: str) -> dict:
         source = str(source or "").strip().lower()
-        if source not in {"outlook", "generic_api", "code_url", "password_totp"}:
-            raise ValueError("source 仅支持 outlook / generic_api / code_url / password_totp")
+        if source not in {"auto", "outlook", "generic_api", "code_url", "password_totp"}:
+            raise ValueError("source 仅支持 auto / outlook / generic_api / code_url / password_totp")
         parsed: list[dict] = []
         invalid = 0
-        for raw in str(text or "").splitlines():
+        invalid_lines: list[int] = []
+        for line_no, raw in enumerate(str(text or "").splitlines(), start=1):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            if source == "password_totp":
-                first_separator = line.find("|")
-                last_separator = line.rfind("|")
-                if first_separator <= 0 or last_separator <= first_separator:
+            effective_source = source
+            if source == "auto":
+                detected = self._detect_line(line)
+                if detected is None:
                     invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
                     continue
+                effective_source, parts = detected
+            elif source == "password_totp":
+                sep = None
+                for candidate in ("----", "====", "|"):
+                    first_sep = line.find(candidate)
+                    last_sep = line.rfind(candidate)
+                    if first_sep > 0 and last_sep > first_sep:
+                        sep = candidate
+                        break
+                if sep is None:
+                    invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
+                    continue
+                first_separator = line.find(sep)
+                last_separator = line.rfind(sep)
                 parts = [
                     line[:first_separator],
-                    line[first_separator + 1:last_separator],
-                    line[last_separator + 1:],
+                    line[first_separator + len(sep):last_separator],
+                    line[last_separator + len(sep):],
                 ]
             elif source in _URL_OTP_SOURCES:
                 parts = line.split("----", 1) if "----" in line else line.split("====", 1)
             else:
                 parts = line.split("----") if "----" in line else line.split("====")
             parts = [part.strip() for part in parts]
-            if source == "outlook":
+            if effective_source == "outlook":
                 if len(parts) < 4 or not parts[0] or not parts[2] or not parts[3]:
                     invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
                     continue
                 parsed.append(
                     {
+                        "source": "outlook",
                         "email": parts[0],
                         "password": parts[1],
                         "client_id": parts[2],
@@ -188,33 +269,47 @@ class MailboxStore:
                         "import_material": line,
                     }
                 )
-            elif source in _URL_OTP_SOURCES:
+            elif effective_source in _URL_OTP_SOURCES:
                 if len(parts) < 2 or not parts[0] or not parts[1]:
                     invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
                     continue
                 try:
                     code_url = (
                         _validate_code_url(parts[1])
-                        if source == "code_url"
+                        if effective_source == "code_url"
                         else _generic_code_url(parts[0], parts[1])
                     )
                 except ValueError:
                     invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
                     continue
                 parsed.append(
-                    {"email": parts[0], "code_url": code_url, "import_material": line}
+                    {
+                        "source": effective_source,
+                        "email": parts[0],
+                        "code_url": code_url,
+                        "import_material": line,
+                    }
                 )
             else:
                 if len(parts) != 3 or not all(parts):
                     invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
                     continue
                 try:
                     totp_secret = normalize_totp_secret(parts[2])
                 except ValueError:
                     invalid += 1
+                    if len(invalid_lines) < 20:
+                        invalid_lines.append(line_no)
                     continue
                 parsed.append(
                     {
+                        "source": "password_totp",
                         "email": parts[0],
                         "password": parts[1],
                         "totp_secret": totp_secret,
@@ -256,8 +351,9 @@ class MailboxStore:
                     "import_material",
                 ):
                     record.pop(key, None)
+                item_source = item.get("source") or source
                 record.update(item)
-                record["source"] = source
+                record["source"] = item_source
                 record["updated_at"] = now
                 records[account_id] = record
                 if existing:
@@ -265,7 +361,13 @@ class MailboxStore:
                 else:
                     inserted += 1
             self._write(records)
-        return {"parsed": len(parsed), "inserted": inserted, "updated": updated, "invalid": invalid}
+        return {
+            "parsed": len(parsed),
+            "inserted": inserted,
+            "updated": updated,
+            "invalid": invalid,
+            "invalid_lines": invalid_lines,
+        }
 
     def update_sale_status(
         self,

@@ -88,13 +88,31 @@ def main() -> None:
     pid_path = settings.data_dir / "server.pid"
     pid_path.write_text(str(os.getpid()) + "\n", encoding="utf-8")
     try:
-        app.run(
-            host=settings.host,
-            port=settings.port,
-            debug=False,
-            threaded=True,
-            use_reloader=False,
-        )
+        serve = None
+        if not args.debug:
+            try:
+                from waitress import serve as waitress_serve
+
+                serve = waitress_serve
+            except ImportError:
+                serve = None
+        if serve is not None:
+            logging.getLogger("waitress").setLevel(logging.WARNING)
+            serve(
+                app,
+                host=settings.host,
+                port=settings.port,
+                threads=16,
+                channel_timeout=120,
+            )
+        else:
+            app.run(
+                host=settings.host,
+                port=settings.port,
+                debug=False,
+                threaded=True,
+                use_reloader=False,
+            )
     finally:
         try:
             if pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):

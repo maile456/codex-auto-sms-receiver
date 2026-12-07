@@ -51,6 +51,8 @@ class CodexSmsPatch:
     module: Any
     original: Any
     patched: Any
+    original_mfa: Any = None
+    patched_mfa: Any = None
     restored: bool = False
 
     def __enter__(self) -> "CodexSmsPatch":
@@ -65,9 +67,76 @@ class CodexSmsPatch:
                 return
             if getattr(self.module, "_do_phone_verification", None) is self.patched:
                 setattr(self.module, "_do_phone_verification", self.original)
+            if (
+                self.patched_mfa is not None
+                and getattr(self.module, "_submit_mfa_totp", None) is self.patched_mfa
+            ):
+                setattr(self.module, "_submit_mfa_totp", self.original_mfa)
             if getattr(self.module, _PATCH_ATTRIBUTE, None) is self:
                 delattr(self.module, _PATCH_ATTRIBUTE)
             self.restored = True
+
+
+def _extract_continue_url(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    containers = [payload]
+    nested = payload.get("data")
+    if isinstance(nested, dict):
+        containers.append(nested)
+    for container in containers:
+        for key in ("continue_url", "continueUrl", "redirect_url", "url"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        page = container.get("page")
+        if isinstance(page, dict):
+            page_payload = page.get("payload")
+            if isinstance(page_payload, dict):
+                val = page_payload.get("url")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _follow_mfa_continue_url(module: Any, session: Any, continue_url: str) -> None:
+    if not continue_url or not callable(getattr(session, "get", None)):
+        return
+    url = continue_url
+    if url.startswith("/"):
+        url = f"https://auth.openai.com{url}"
+    if not url.startswith("https://"):
+        return
+    try:
+        from urllib.parse import urljoin
+
+        current = url
+        for hop in range(6):
+            if current.startswith(("http://localhost", "http://127.0.0.1")):
+                module.logger.info("[Codex] MFA 跟随 continue_url 命中本地回调，停止跳转 hop=%s", hop)
+                return
+            resp = session.get(current, allow_redirects=False)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            headers = getattr(resp, "headers", None) or {}
+            loc = headers.get("location") or headers.get("Location") or ""
+            module.logger.info(
+                "[Codex] MFA 跟随 continue_url hop=%s status=%s url=%s",
+                hop,
+                status,
+                current[:120],
+            )
+            if "/add-phone" in current and status == 200:
+                setattr(session, "_codex_add_phone_visited", True)
+            if status in {301, 302, 303, 307, 308} and loc:
+                next_url = urljoin(current, str(loc).strip())
+                if next_url.startswith(("http://localhost", "http://127.0.0.1")):
+                    module.logger.info("[Codex] MFA 跟随重定向命中本地回调，停止跳转 hop=%s", hop)
+                    return
+                current = next_url
+                continue
+            return
+    except Exception as exc:
+        module.logger.debug("[Codex] MFA 跟随 continue_url 忽略异常: %s", type(exc).__name__)
 
 
 def _cancel_without_masking(
@@ -87,6 +156,132 @@ def _cancel_without_masking(
         )
 
 
+import os
+import re
+import time
+
+
+class _HeroFallbackProvider:
+    """Lightweight Hero-SMS provider used when Getatext hits HTTP 409."""
+
+    def __init__(self, base_provider: Any, *, api_key: str, country: str, max_price: str, logger: Any):
+        from src.hero_sms import HeroSmsAdapter
+
+        self._base = base_provider
+        self._country = str(country or "52").strip() or "52"
+        self._max_price = str(max_price or "0.13").strip() or "0.13"
+        self._logger = logger
+        self._adapter = HeroSmsAdapter(
+            api_key,
+            provider_error=base_provider.SmsProviderError,
+            no_numbers_error=base_provider.SmsNoNumbersError,
+            no_balance_error=base_provider.SmsNoBalanceError,
+        )
+
+    def acquire_number(self, http: Any) -> tuple[str, str]:
+        resp = self._adapter.request(
+            http,
+            {
+                "action": "getNumber",
+                "service": "dr",
+                "country": self._country,
+                "maxPrice": self._max_price,
+            },
+        )
+        parts = str(resp or "").strip().split(":")
+        if len(parts) < 3 or parts[0] != "ACCESS_NUMBER":
+            raise self._base.SmsProviderError(
+                f"Hero-SMS unexpected getNumber response: {resp}"
+            )
+        activation_id = parts[1].strip()
+        phone = "".join(ch for ch in parts[2] if ch.isdigit())
+        self._logger.info(
+            "[SMS:HeroFallback] acquired country=%s max_price=%s activation_id=%s",
+            self._country,
+            self._max_price,
+            activation_id,
+        )
+        return activation_id, phone
+
+    def set_status(self, activation_id: str, status: int, http: Any = None) -> None:
+        if http is None:
+            return
+        self._adapter.request(
+            http,
+            {"action": "setStatus", "id": activation_id, "status": int(status)},
+        )
+
+    def wait_for_sms_code(self, activation_id: str, http: Any) -> str:
+        timeout = 120
+        try:
+            timeout = max(30, int(os.getenv("SMS_TIMEOUT", "120") or 120))
+        except ValueError:
+            timeout = 120
+        deadline = time.monotonic() + timeout
+        poll_interval = 5
+        round_no = 0
+        while time.monotonic() < deadline:
+            round_no += 1
+            text = str(
+                self._adapter.request(
+                    http, {"action": "getStatus", "id": activation_id}
+                )
+                or ""
+            ).strip()
+            if text.startswith("STATUS_OK:"):
+                raw_code = text.split(":", 1)[1].strip()
+                m = re.search(r"\b(\d{4,8})\b", raw_code)
+                code = m.group(1) if m else raw_code
+                self._logger.info(
+                    "[SMS:HeroFallback] 第 %s 轮收到验证码 activation_id=%s",
+                    round_no,
+                    activation_id,
+                )
+                return code
+            if text in {"STATUS_CANCEL", "NO_ACTIVATION"}:
+                raise self._base.SmsProviderError(f"Hero-SMS activation cancelled: {text}")
+            remaining = max(0, int(deadline - time.monotonic()))
+            if remaining <= 0:
+                break
+            time.sleep(min(poll_interval, remaining))
+        raise self._base.SmsCodeTimeout(f"Hero-SMS 等待验证码超时 activation_id={activation_id}")
+
+    def complete(self, activation_id: str, http: Any) -> None:
+        self.set_status(activation_id, 6, http=http)
+
+    def cancel(self, activation_id: str, http: Any) -> None:
+        self.set_status(activation_id, 8, http=http)
+
+
+def _hero_409_fallback_enabled() -> bool:
+    flag = str(os.getenv("SMS_FALLBACK_HERO_ON_409", "") or "").strip().lower()
+    return flag in {"1", "true", "yes", "on"} and bool(
+        str(os.getenv("HERO_SMS_API_KEY", "") or "").strip()
+    )
+
+
+def _configured_attempt_limits() -> dict[SmsFailure, int] | None:
+    overrides: dict[SmsFailure, int] = {}
+    mapping = {
+        "SMS_RETRY_FRAUD_GUARD": SmsFailure.FRAUD_GUARD,
+        "SMS_RETRY_UNKNOWN_SEND": SmsFailure.UNKNOWN_SEND,
+        "SMS_RETRY_NUMBER_IN_USE": SmsFailure.NUMBER_IN_USE,
+        "SMS_RETRY_NUMBER_REJECTED": SmsFailure.NUMBER_REJECTED,
+        "SMS_RETRY_SMS_TIMEOUT": SmsFailure.SMS_TIMEOUT,
+    }
+    for env_key, failure in mapping.items():
+        raw = str(os.getenv(env_key, "") or "").strip()
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if value >= 1:
+            overrides[failure] = min(10, value)
+    return overrides or None
+
+
 def _retry_or_stop(
     module: Any,
     failure: SmsFailure,
@@ -100,6 +295,7 @@ def _retry_or_stop(
         occurrence=counters[failure],
         total_attempts=total_attempts,
         max_attempts=max_attempts,
+        attempt_limits=_configured_attempt_limits(),
     )
     module.logger.warning(
         "[Codex] add-phone/send 未成功 reason=smart_sms smart_sms_code=%s",
@@ -136,18 +332,35 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
     except (TypeError, ValueError):
         max_attempts = 1
     counters: Counter[SmsFailure] = Counter()
+    session_proxies = getattr(session, "proxies", None)
+    if session_proxies:
+        module.logger.info("[Codex] 当前接码会话代理: %s", session_proxies)
+    if callable(getattr(session, "get", None)) and not getattr(session, "_codex_add_phone_visited", False):
+        try:
+            page_resp = session.get("https://auth.openai.com/add-phone", allow_redirects=True)
+            module.logger.info(
+                "[Codex] 预访 add-phone 页面 status=%s url=%s",
+                getattr(page_resp, "status_code", "-"),
+                str(getattr(page_resp, "url", "") or "")[:120],
+            )
+        except Exception as exc:
+            module.logger.debug("[Codex] 预访 add-phone 页面忽略异常: %s", type(exc).__name__)
+
+    active_provider: Any = provider
+    active_provider_name = str(module._sms_provider_name() or "").strip().lower()
+    hero_fallback_used = False
 
     try:
         for attempt in range(1, max_attempts + 1):
             activation_id: str | None = None
             try:
                 with _terminal_provider_abort_scope():
-                    activation_id, phone = provider.acquire_number(http)
+                    activation_id, phone = active_provider.acquire_number(http)
                 module.logger.info(
                     "[Codex] 手机号验证尝试 %s/%s provider=%s activation_id=%s",
                     attempt,
                     max_attempts,
-                    module._sms_provider_name(),
+                    active_provider_name,
                     activation_id,
                 )
 
@@ -168,8 +381,44 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     upstream_reason,
                 )
                 if failure is not None:
+                    err_code = ""
+                    err_type = ""
+                    err_msg = ""
+                    err_keys: list[str] = []
+                    try:
+                        parsed_err = _resp_json(send_response)
+                        if isinstance(parsed_err, dict):
+                            err_keys = [str(k) for k in list(parsed_err.keys())[:8]]
+                            err_obj = parsed_err.get("error")
+                            if isinstance(err_obj, dict):
+                                err_code = str(err_obj.get("code") or "")[:64]
+                                err_type = str(err_obj.get("type") or "")[:64]
+                                err_msg = str(err_obj.get("message") or "")[:160]
+                            elif isinstance(err_obj, str):
+                                err_msg = err_obj[:160]
+                            if not err_code and isinstance(parsed_err.get("code"), str):
+                                err_code = str(parsed_err.get("code") or "")[:64]
+                            if not err_msg:
+                                for key in ("message", "detail", "reason"):
+                                    val = parsed_err.get(key)
+                                    if isinstance(val, str) and val.strip():
+                                        err_msg = val.strip()[:160]
+                                        break
+                    except Exception:
+                        pass
+                    if phone:
+                        err_msg = err_msg.replace(str(phone), "[REDACTED]")
+                    module.logger.warning(
+                        "[Codex] add-phone/send 详情 status=%s upstream_reason=%s keys=%s err_type=%s err_code=%s err_msg=%s",
+                        send_response.status_code,
+                        upstream_reason or "-",
+                        err_keys or "-",
+                        err_type or "-",
+                        err_code or "-",
+                        err_msg or "-",
+                    )
                     _cancel_without_masking(
-                        provider,
+                        active_provider,
                         activation_id,
                         http,
                         module.logger,
@@ -184,12 +433,12 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     )
                     continue
 
-                provider.set_status(activation_id, 1, http=http)
+                active_provider.set_status(activation_id, 1, http=http)
                 module.logger.info(
                     "[Codex] 短信已发送，开始轮询验证码 activation_id=%s",
                     activation_id,
                 )
-                sms_code = provider.wait_for_sms_code(activation_id, http)
+                sms_code = active_provider.wait_for_sms_code(activation_id, http)
 
                 validate_response = module._post_json(
                     session,
@@ -218,7 +467,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                         else SmsFailure.OTP_REJECTED
                     )
                     _cancel_without_masking(
-                        provider,
+                        active_provider,
                         activation_id,
                         http,
                         module.logger,
@@ -233,17 +482,24 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     )
                     continue
 
-                provider.complete(activation_id, http)
+                active_provider.complete(activation_id, http)
                 activation_id = None
                 setattr(module, "_manager_phone_verified", True)
                 module.logger.info("[Codex] 手机号验证通过")
-                return
+                resp_json_fn = getattr(module, "_resp_json", None)
+                if callable(resp_json_fn):
+                    return resp_json_fn(validate_response)
+                try:
+                    data = validate_response.json()
+                    return data if isinstance(data, dict) else {}
+                except Exception:
+                    return {}
 
             except SmartSmsStop:
                 raise
             except TerminalSmsProviderAbort as exc:
                 _cancel_without_masking(
-                    provider,
+                    active_provider,
                     activation_id,
                     http,
                     module.logger,
@@ -251,7 +507,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 raise _stop_for_provider_failure(exc.failure)
             except provider.SmsNoNumbersError:
                 _cancel_without_masking(
-                    provider,
+                    active_provider,
                     activation_id,
                     http,
                     module.logger,
@@ -259,7 +515,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 raise _stop_for_provider_failure(SmsFailure.NO_NUMBERS)
             except provider.SmsNoBalanceError:
                 _cancel_without_masking(
-                    provider,
+                    active_provider,
                     activation_id,
                     http,
                     module.logger,
@@ -267,7 +523,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 raise _stop_for_provider_failure(SmsFailure.NO_BALANCE)
             except provider.SmsCodeTimeout:
                 _cancel_without_masking(
-                    provider,
+                    active_provider,
                     activation_id,
                     http,
                     module.logger,
@@ -283,7 +539,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 continue
             except provider.SmsProviderError as exc:
                 _cancel_without_masking(
-                    provider,
+                    active_provider,
                     activation_id,
                     http,
                     module.logger,
@@ -306,7 +562,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 continue
             except Exception:
                 _cancel_without_masking(
-                    provider,
+                    active_provider,
                     activation_id,
                     http,
                     module.logger,
@@ -369,15 +625,31 @@ def install_codex_sms_overlay(codex_oauth: Any) -> CodexSmsPatch:
 
         original = codex_oauth._do_phone_verification
 
-        def patched(session: Any) -> None:
+        def patched(session: Any) -> Any:
             return _managed_phone_verification(codex_oauth, session)
+
+        original_mfa = getattr(codex_oauth, "_submit_mfa_totp", None)
+        patched_mfa = None
+        if callable(original_mfa):
+            def _wrapped_mfa(session: Any, *args: Any, **kwargs: Any) -> Any:
+                payload = original_mfa(session, *args, **kwargs)
+                continue_url = _extract_continue_url(payload)
+                if continue_url:
+                    _follow_mfa_continue_url(codex_oauth, session, continue_url)
+                return payload
+
+            patched_mfa = _wrapped_mfa
 
         patch = CodexSmsPatch(
             module=codex_oauth,
             original=original,
             patched=patched,
+            original_mfa=original_mfa,
+            patched_mfa=patched_mfa,
         )
         codex_oauth._do_phone_verification = patched
+        if patched_mfa is not None:
+            codex_oauth._submit_mfa_totp = patched_mfa
         setattr(codex_oauth, _PATCH_ATTRIBUTE, patch)
         return patch
 

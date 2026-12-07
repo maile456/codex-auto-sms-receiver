@@ -94,7 +94,7 @@ _OLD_OTP_SECRET = re.compile(
 )
 _PASSWORD_TOTP_MATERIAL = re.compile(
     r"(?i)([A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,63})"
-    r"\|([^\r\n]+)\|([A-Z2-7][A-Z2-7=\s-]{7,})"
+    r"(?:\||----|====)([^\r\n]+)(?:\||----|====)([A-Z2-7][A-Z2-7=\s-]{7,})"
 )
 _GENERIC_API_KEY_MATERIAL = re.compile(
     r"(?i)([A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,63})"
@@ -138,9 +138,9 @@ _TIMELINE_LEVEL_FILTERS = {"important", "all", "problem", "warn", "info"}
 _ACCOUNT_LOG_NAME = re.compile(r"^codex-(?P<account_id>[0-9a-f]{24})-", re.IGNORECASE)
 
 _SMS_ACQUIRED = re.compile(
-    r"^\[SMS:Hero\]\s+acquired\s+country=(?P<country>\d{1,5})\s+"
+    r"^\[SMS:(?:Hero|Getatext)\]\s+acquired\s+country=(?P<country>[A-Za-z0-9]{1,5})\s+"
     r"price=(?P<price>auto|\d{1,12}(?:\.\d{1,8})?)\s+"
-    r"action=(?P<action>[A-Za-z0-9_]{1,32})\s+activation_id=(?P<activation>[^,\s]{1,256})",
+    r"action=(?P<action>[A-Za-z0-9_-]{1,32})\s+activation_id=(?P<activation>[^,\s]{1,256})",
     re.IGNORECASE,
 )
 _SMS_PHONE_ATTEMPT = re.compile(
@@ -169,6 +169,7 @@ _SMS_STATUS: dict[str, tuple[str, str]] = {
     "code_received": ("已收到验证码", "接码平台已收到验证码"),
     "verified": ("验证成功", "手机号验证通过"),
     "fraud_guard": ("风控拒绝", "OpenAI 风控拒绝"),
+    "session_invalid": ("登录会话失效", "需人工登录该账号完成手机验证后重跑"),
     "number_in_use": ("号码已使用", "号码已被其他账号使用"),
     "rate_limited": ("请求过多", "OpenAI 限制了验证请求"),
     "send_rejected": ("发送被拒", "OpenAI 未接受短信发送请求"),
@@ -179,6 +180,7 @@ _SMS_STATUS: dict[str, tuple[str, str]] = {
 _SMS_PENDING_STATUSES = {"acquired", "waiting_code", "code_received"}
 _SMS_FAILED_STATUSES = {
     "fraud_guard",
+    "session_invalid",
     "number_in_use",
     "rate_limited",
     "send_rejected",
@@ -351,6 +353,8 @@ def _set_sms_status(record: dict[str, Any], status: str, timestamp: str = "") ->
 
 def _sms_rejection_status(body: str) -> str:
     lowered = body.casefold()
+    if "invalid_state" in lowered or "sign-in session is no longer valid" in lowered:
+        return "session_invalid"
     if "phone_number_in_use" in lowered or "phone number already in use" in lowered:
         return "number_in_use"
     if "rate_limit_exceeded" in lowered or "reason=send_limited" in lowered:
@@ -396,6 +400,11 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
                 "getnumber": "getNumber",
                 "getnumberv2": "getNumberV2",
             }.get(raw_action, "other")
+            raw_country = str(matched.group("country") or "").strip()
+            try:
+                country_id = int(raw_country)
+            except ValueError:
+                country_id = 187 if raw_country.upper() in {"US", "USA"} else 0
             status_label, detail = _SMS_STATUS["acquired"]
             active = {
                 "id": hashlib.sha256(
@@ -403,7 +412,7 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
                 ).hexdigest()[:20],
                 "acquired_at": timestamp,
                 "completed_at": "",
-                "country_id": int(matched.group("country")),
+                "country_id": country_id,
                 "phone_number": "",
                 "price": _decimal_text(price) if price is not None else None,
                 "action": action,
@@ -552,6 +561,8 @@ def _timeline_summary(body: str) -> str:
 
     detail = re.sub(r"^\[[^\]\r\n]{1,80}\]\s*", "", str(body or "").strip())
     lowered = detail.casefold()
+    if "invalid_state" in lowered or "sign-in session is no longer valid" in lowered:
+        return "登录会话失效，需人工绑定手机"
     if "phone_number_in_use" in lowered or "phone number already in use" in lowered:
         return "号码已被使用，准备换号"
     if "fraud_guard" in lowered or "suspicious behavior" in lowered:
@@ -756,6 +767,18 @@ class ArtifactStore:
         self._sms_statistics_cache_key: tuple[tuple[str, int, int], ...] | None = None
         self._sms_statistics_cache_value: dict[str, Any] | None = None
         self._sms_statistics_cache_lock = threading.RLock()
+        self._credential_meta_cache: OrderedDict[
+            tuple[str, int, int], dict[str, Any]
+        ] = OrderedDict()
+        self._credential_meta_cache_lock = threading.RLock()
+        self._phone_cache: OrderedDict[
+            str, tuple[tuple[tuple[str, int, int], ...], dict[str, str] | None]
+        ] = OrderedDict()
+        self._phone_cache_lock = threading.RLock()
+        self._log_events_cache: OrderedDict[
+            tuple[str, int, int], tuple[list[dict[str, Any]], dict[str, int]]
+        ] = OrderedDict()
+        self._log_events_cache_lock = threading.RLock()
 
     @staticmethod
     def _files(root: Path, pattern: str, *, recursive: bool) -> Iterable[tuple[Path, str]]:
@@ -826,6 +849,21 @@ class ArtifactStore:
             **oauth_metadata,
         }
 
+    def _cached_credential_metadata(self, path: Path, stat: Any) -> dict[str, Any]:
+        cache_key = (str(path), int(stat.st_mtime_ns), int(stat.st_size))
+        with self._credential_meta_cache_lock:
+            cached = self._credential_meta_cache.get(cache_key)
+            if cached is not None:
+                self._credential_meta_cache.move_to_end(cache_key)
+                return dict(cached)
+        metadata = self._credential_metadata(path)
+        with self._credential_meta_cache_lock:
+            self._credential_meta_cache[cache_key] = dict(metadata)
+            self._credential_meta_cache.move_to_end(cache_key)
+            while len(self._credential_meta_cache) > 4096:
+                self._credential_meta_cache.popitem(last=False)
+        return metadata
+
     def list_credentials(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for path, relative in self._files(self.credential_dir, "*.json", recursive=False):
@@ -833,7 +871,7 @@ class ArtifactStore:
                 stat = path.stat()
             except OSError:
                 continue
-            metadata = self._credential_metadata(path)
+            metadata = self._cached_credential_metadata(path, stat)
             rows.append(
                 {
                     "id": _artifact_id("credential", relative),
@@ -954,18 +992,25 @@ class ArtifactStore:
         normalized = str(account_id or "").strip().lower()
         if len(normalized) != 24 or any(char not in "0123456789abcdef" for char in normalized):
             return None
-        candidates: list[tuple[float, Path]] = []
-        for path, _ in self._files(self.log_dir, "*.log", recursive=True):
-            if not path.name.lower().startswith(f"codex-{normalized}-"):
-                continue
+        candidates: list[tuple[float, int, int, Path]] = []
+        pattern = f"codex-{normalized}-*.log"
+        for path, _ in self._files(self.log_dir, pattern, recursive=True):
             try:
-                candidates.append((path.stat().st_mtime, path))
+                st = path.stat()
+                candidates.append((st.st_mtime, st.st_mtime_ns, st.st_size, path))
             except OSError:
                 continue
         candidates.sort(key=lambda item: item[0], reverse=True)
-        for _, path in candidates:
+        signature = tuple((str(path), mtime_ns, size) for _, mtime_ns, size, path in candidates)
+        with self._phone_cache_lock:
+            cached = self._phone_cache.get(normalized)
+            if cached is not None and cached[0] == signature:
+                self._phone_cache.move_to_end(normalized)
+                return dict(cached[1]) if cached[1] is not None else None
+        result: dict[str, str] | None = None
+        for _, _, size, path in candidates:
             try:
-                if path.stat().st_size > _MAX_VIEW_LOG_BYTES:
+                if size > _MAX_VIEW_LOG_BYTES:
                     continue
                 content = _read_log_text(path)
             except OSError:
@@ -983,8 +1028,14 @@ class ArtifactStore:
                 if _SMS_VERIFIED.match(body) and phone:
                     verified_at = _event_timestamp(matched_log.group("timestamp"))
             if phone and verified_at:
-                return {"phone_number": phone, "phone_verified_at": verified_at}
-        return None
+                result = {"phone_number": phone, "phone_verified_at": verified_at}
+                break
+        with self._phone_cache_lock:
+            self._phone_cache[normalized] = (signature, dict(result) if result is not None else None)
+            self._phone_cache.move_to_end(normalized)
+            while len(self._phone_cache) > 4096:
+                self._phone_cache.popitem(last=False)
+        return result
 
     def log_file(self, artifact_id: str) -> Path | None:
         value = self._resolve("log", artifact_id)
@@ -1026,18 +1077,33 @@ class ArtifactStore:
         if len(normalized_query) > 200 or any(ord(char) < 32 for char in normalized_query):
             raise ValueError("日志搜索关键词过长或包含控制字符")
 
-        try:
-            content = _read_log_text(path)
-        except OSError as exc:
-            raise OSError(f"无法读取日志文件: {type(exc).__name__}") from exc
         category = "oauth" if path.name.lower().startswith("codex-") else "system"
-        events = _parse_log_events(content, relative=relative, category=category)
+        cache_key = (relative, int(stat.st_mtime_ns), int(stat.st_size))
+        cached_pair = None
+        with self._log_events_cache_lock:
+            cached_pair = self._log_events_cache.get(cache_key)
+            if cached_pair is not None:
+                self._log_events_cache.move_to_end(cache_key)
+        if cached_pair is not None:
+            events, cached_counts = cached_pair
+            level_counts = dict(cached_counts)
+        else:
+            try:
+                content = _read_log_text(path)
+            except OSError as exc:
+                raise OSError(f"无法读取日志文件: {type(exc).__name__}") from exc
+            events = _parse_log_events(content, relative=relative, category=category)
 
-        level_counts = {name: 0 for name in ("trace", "debug", "info", "warn", "error", "fatal", "unknown")}
-        for event in events:
-            key = str(event.get("severity_text") or "unknown").lower()
-            key = key if key in level_counts else "unknown"
-            level_counts[key] += 1
+            level_counts = {name: 0 for name in ("trace", "debug", "info", "warn", "error", "fatal", "unknown")}
+            for event in events:
+                key = str(event.get("severity_text") or "unknown").lower()
+                key = key if key in level_counts else "unknown"
+                level_counts[key] += 1
+            with self._log_events_cache_lock:
+                self._log_events_cache[cache_key] = (events, dict(level_counts))
+                self._log_events_cache.move_to_end(cache_key)
+                while len(self._log_events_cache) > 16:
+                    self._log_events_cache.popitem(last=False)
 
         filtered = events
         if normalized_level == "problem":

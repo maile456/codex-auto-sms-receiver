@@ -34,3 +34,11 @@ tests/tmp*/
 .ruff_cache/
 .vscode/
 .idea/
+.DS_Store
+*.bak
+*.swp
+
+# 本地临时调试/运维脚本（保留 ops/local/ 与 ops/upstream/）
+ops/*.py
+ops/*.sh
+ops/*.txt

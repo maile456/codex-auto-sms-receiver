@@ -1117,18 +1117,19 @@ def _do_phone_verification_if_present(driver) -> None:
     http = sms_provider._http()
     max_retries = int(getattr(sms_provider._cfg, "SMS_MAX_RETRIES", 10) or 10) if hasattr(sms_provider, "_cfg") else 10
     try:
-        # 如果页面没有手机号输入框，直接返回。
-        try:
-            end_detect = time.time() + 8
-            while time.time() < end_detect and not _has_strict_add_phone_form(driver):
-                # 如果已经在验证码页，说明手机步骤之前已提交过；继续处理验证码页，不应当跳过。
-                if _is_phone_code_page(driver):
+        # 如果页面没有手机号输入框，直接返回；导航切换期间忽略瞬时执行上下文异常。
+        detected_phone = False
+        end_detect = time.time() + 15
+        while time.time() < end_detect:
+            try:
+                if _has_strict_add_phone_form(driver) or _is_phone_code_page(driver) or _is_add_phone_page(driver):
+                    detected_phone = True
                     break
-                time.sleep(0.5)
-            if not (_has_strict_add_phone_form(driver) or _is_phone_code_page(driver)):
-                raise RuntimeError("not_phone_flow")
-        except Exception:
-            logger.info("[Codex][Browser] 未检测到手机号验证页，跳过手机步骤")
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if not detected_phone:
+            logger.info("[Codex][Browser] 未检测到手机号验证页，跳过手机步骤 (url=%s)", str(getattr(driver, "current_url", "") or "")[:120])
             return
 
         last_err = None
@@ -1221,6 +1222,10 @@ def _finish_consent_workspace(driver) -> str:
         if callback:
             return callback
         current = str(driver.current_url or "")
+        if "/add-phone" in current.lower() or "/phone-verification" in current.lower():
+            logger.info("[Codex][Browser] 授权阶段检测到手机号验证页 (%s)，转入接码流程", current[:120])
+            _do_phone_verification_if_present(driver)
+            continue
         clicked = False
         for selectors in [
             ["//button[contains(., 'Allow')]", "//button[contains(., 'Authorize')]", "//button[contains(., 'Continue')]"],
@@ -1400,8 +1405,28 @@ def _run_roxy_codex_oauth_once(
 
         if not code_verifier:
             raise RuntimeError("[Codex][Browser] local 模式缺少 code_verifier")
-        session = proto.BrowserSession(proxy=proxy)
-        token_resp = proto.exchange_codex_token(session, code, code_verifier)
+        token_resp = None
+        last_token_exc = None
+        for token_try in range(1, 4):
+            session = proto.BrowserSession(proxy=proxy if token_try == 1 else None)
+            try:
+                token_resp = proto.exchange_codex_token(session, code, code_verifier)
+                break
+            except Exception as exc:
+                last_token_exc = exc
+                logger.warning(
+                    "[Codex][Browser] 换 token 尝试 %s/3 失败（换代理重试）：%s",
+                    token_try,
+                    str(exc)[:180],
+                )
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                if token_try < 3:
+                    time.sleep(1.5)
+        if token_resp is None:
+            raise last_token_exc or RuntimeError("[Codex][Browser] 换 token 失败")
         id_claims = proto._parse_id_token(token_resp.get("id_token", ""))
         effective_email = id_claims.get("email") or email
         storage = proto.build_codex_storage(token_resp, id_claims)

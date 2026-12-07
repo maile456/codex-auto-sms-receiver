@@ -40,15 +40,37 @@ def _parse_time(value: Any) -> float:
 _PHONE_ATTEMPT = re.compile(r"手机验证尝试\s+\d+\s*/\s*\d+.*?号码=\+?(\d{7,15})")
 
 
+_DOTENV_CACHE_LOCK = threading.Lock()
+_DOTENV_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, str | None]]] = {}
+
+
 def _project_env(project_root: Path, name: str, default: str = "") -> str:
     """Read a setting from the process first, then the receiver .env file."""
     value = os.getenv(name)
     if value not in (None, ""):
         return str(value)
     try:
-        from dotenv import dotenv_values
+        env_path = Path(project_root) / ".env"
+        cache_key = str(env_path)
+        try:
+            st = env_path.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        with _DOTENV_CACHE_LOCK:
+            cached = _DOTENV_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            loaded = cached[1]
+        elif sig is None:
+            loaded = {}
+            with _DOTENV_CACHE_LOCK:
+                _DOTENV_CACHE[cache_key] = (None, loaded)
+        else:
+            from dotenv import dotenv_values
 
-        loaded = dotenv_values(project_root / ".env")
+            loaded = dict(dotenv_values(env_path))
+            with _DOTENV_CACHE_LOCK:
+                _DOTENV_CACHE[cache_key] = (sig, loaded)
         raw = loaded.get(name)
         if raw not in (None, ""):
             return str(raw)
@@ -103,27 +125,34 @@ class CodexJobManager:
             return {"available": False, "reason": "缺少依赖：" + ", ".join(missing)}
         driver = _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol").strip().lower()
         auth_source = _project_env(self.settings.project_root, "CODEX_AUTH_URL_SOURCE", "local").strip().lower()
-        if driver not in {"protocol", "api", "http", "roxy", "roxybrowser", "fingerprint", "browser"}:
+        if driver not in {"protocol", "api", "http", "roxy", "roxybrowser", "fingerprint", "browser", "cloak", "cloakbrowser"}:
             return {"available": False, "reason": f"不支持的 OAuth 驱动：{driver}"}
         if auth_source == "cpa" and not _project_env(self.settings.project_root, "CPA_MANAGEMENT_KEY").strip():
             return {"available": False, "reason": "CPA 模式缺少 CPA_MANAGEMENT_KEY"}
-        if not reauth and not _project_env(self.settings.project_root, "HERO_SMS_API_KEY").strip():
-            return {"available": False, "reason": "Hero SMS 缺少 HERO_SMS_API_KEY"}
-        try:
-            countries = normalize_hero_countries(
-                _project_env(self.settings.project_root, "HERO_SMS_COUNTRIES")
-            )
-        except ValueError:
-            countries = []
-        if not reauth and not countries:
-            return {"available": False, "reason": "Hero SMS 至少需要选择 1 个国家"}
+        sms_provider = _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower()
+        if not reauth:
+            if sms_provider == "getatext":
+                if not _project_env(self.settings.project_root, "GETATEXT_API_KEY").strip():
+                    return {"available": False, "reason": "Getatext 缺少 GETATEXT_API_KEY"}
+            else:
+                if not _project_env(self.settings.project_root, "HERO_SMS_API_KEY").strip():
+                    return {"available": False, "reason": "Hero SMS 缺少 HERO_SMS_API_KEY"}
+                try:
+                    countries = normalize_hero_countries(
+                        _project_env(self.settings.project_root, "HERO_SMS_COUNTRIES")
+                    )
+                except ValueError:
+                    countries = []
+                if not countries:
+                    return {"available": False, "reason": "Hero SMS 至少需要选择 1 个国家"}
         return {"available": True, "reason": ""}
 
     def runtime_config(self) -> dict:
+        sms_provider = _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower() or "hero"
         return {
             "driver": _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol"),
             "auth_source": _project_env(self.settings.project_root, "CODEX_AUTH_URL_SOURCE", "local") or "local",
-            "sms_provider": "hero",
+            "sms_provider": sms_provider if sms_provider in {"hero", "getatext"} else "hero",
             "outlook_fetch_mode": os.getenv("OUTLOOK_FETCH_MODE", "direct") or "direct",
             "pipeline_max_concurrency": self._max_concurrency(),
             "pipeline_max_retries": self._MAX_RETRY_LIMIT,
@@ -182,7 +211,7 @@ class CodexJobManager:
         temporary = self._data_dir / f".{self._state_path.name}.{uuid.uuid4().hex}.tmp"
         payload = {"version": 1, "pipelines": self._pipelines, "jobs": self._jobs}
         with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -594,6 +623,8 @@ class CodexJobManager:
                 "mailbox": mailbox,
                 "log_path": str(log_path),
                 "reauth": bool(job.get("reauth")),
+                "force_sms_provider": str(job.get("force_sms_provider") or ""),
+                "force_driver": str(job.get("force_driver") or ""),
             }
         )
         self._active_dispatches[dispatch_id] = {
@@ -641,6 +672,14 @@ class CodexJobManager:
             return "sms_bad_key", False, 0
         if "fraud_guard" in text or "suspicious behavior" in text:
             return "fraud_guard", False, 0
+        if (
+            "session_invalid" in text
+            or "invalid_state" in text
+            or "sign-in session is no longer valid" in text
+            or "登录会话已失效" in text
+        ):
+            # 会话状态机作废，只能人工把该账号的手机验证做完再重跑。
+            return "session_invalid", False, 0
         if "phone_number_in_use" in text or "phone number already in use" in text:
             return "phone_number_in_use", False, 0
         if "邮箱" in text and any(value in text for value in ("凭证", "refresh", "未就绪")):
@@ -648,24 +687,62 @@ class CodexJobManager:
         return "task_failed", False, 0
 
     @staticmethod
-    def _phone_from_log(path: str | None) -> str:
+    def _phone_status_from_log(path: str | None) -> tuple[bool, str]:
         if not path:
-            return ""
+            return False, ""
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return ""
+            return False, ""
         phone_success = (
             "手机号验证通过" in text
             or (
-                "手机 OTP 提交后状态：left_phone_flow" in text
+                (
+                    "手机 OTP 提交后状态：left_phone_flow" in text
+                    or "手机 OTP 提交后状态：callback" in text
+                )
                 and "已标记完成 activation_id=" in text
             )
         )
-        if not phone_success:
-            return ""
-        matches = _PHONE_ATTEMPT.findall(text)
-        return f"+{matches[-1]}" if matches else ""
+        if phone_success:
+            matches = _PHONE_ATTEMPT.findall(text)
+            return True, (f"+{matches[-1]}" if matches else "")
+        if (
+            "服务端未要求手机号，跳过接码" in text
+            or "跳过接码尝试直接获取凭证" in text
+            or "未检测到手机号验证页，跳过手机步骤" in text
+        ):
+            return True, ""
+        return False, ""
+
+    @classmethod
+    def _phone_from_log(cls, path: str | None) -> str:
+        _, phone = cls._phone_status_from_log(path)
+        return phone
+
+    def _has_multi_proxy_pool(self) -> bool:
+        raw = _project_env(self.settings.project_root, "PROXY_POOL", "").strip()
+        if not raw:
+            raw = str(os.getenv("PROXY_POOL", "") or "").strip()
+        if not raw:
+            return False
+        if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+            raw = raw[1:-1].strip()
+        items: list[str] = []
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    items = [str(item).strip() for item in parsed if str(item).strip()]
+            except Exception:
+                items = []
+        if not items:
+            for line in raw.splitlines():
+                for part in line.split(","):
+                    cleaned = part.strip().strip('"').strip("'")
+                    if cleaned:
+                        items.append(cleaned)
+        return len([item for item in items if "://" in item]) >= 2
 
     def _handle_result_locked(self, job: dict[str, Any], response: dict[str, Any], pipeline: dict[str, Any]) -> None:
         result = response.get("result") if isinstance(response.get("result"), dict) else {}
@@ -693,14 +770,14 @@ class CodexJobManager:
         message = _redact_log_text(message)[:500]
 
         if status == "success":
-            phone_number = self._phone_from_log(job.get("log_path"))
+            phone_verified, phone_number = self._phone_status_from_log(job.get("log_path"))
             reauth = bool(job.get("reauth"))
             job.update(
                 status="success",
                 stage="凭证已刷新" if reauth else "已完成",
                 message=message[:500],
                 credential_path=credential_path,
-                phone_verified=bool(phone_number),
+                phone_verified=phone_verified,
                 phone_number=phone_number,
                 failure_code="",
                 retryable=False,
@@ -714,7 +791,7 @@ class CodexJobManager:
                 status="success",
                 message=message[:500],
                 credential_path=credential_path,
-                phone_verified=None if reauth else bool(phone_number),
+                phone_verified=None if reauth else phone_verified,
                 phone_number=None if reauth else (phone_number or None),
             )
             if self._success_callback is not None:
@@ -746,6 +823,61 @@ class CodexJobManager:
             return
 
         failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
+        auto_cloak_on_409 = (
+            failure_code == "session_invalid"
+            and not str(job.get("force_driver") or "").strip()
+            and not bool(job.get("reauth"))
+            and _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol").strip().lower()
+            in {"protocol", "api", "http"}
+            and _project_env(self.settings.project_root, "AUTO_CLOAK_FALLBACK_ON_409", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+            and bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
+            and bool(
+                _project_env(self.settings.project_root, "CLOAK_LICENSE_KEY", "").strip()
+                or _project_env(self.settings.project_root, "CLOAKBROWSER_LICENSE_KEY", "").strip()
+            )
+        )
+        hero_409_fallback = (
+            not auto_cloak_on_409
+            and failure_code == "session_invalid"
+            and not str(job.get("force_sms_provider") or "").strip()
+            and not bool(job.get("reauth"))
+            and _project_env(self.settings.project_root, "SMS_FALLBACK_HERO_ON_409", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+            and bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
+        )
+        if auto_cloak_on_409:
+            job["force_driver"] = "cloak"
+            job["force_sms_provider"] = "hero"
+            retryable = True
+            minimum_delay = 5
+            if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
+                job["max_attempts"] = int(job.get("attempt") or 1) + 1
+            message = f"协议遇 409，自动退化 CloakBrowser + HeroSMS 墨西哥重试：{message}"
+        elif hero_409_fallback:
+            job["force_sms_provider"] = "hero"
+            retryable = True
+            minimum_delay = 5
+            if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
+                job["max_attempts"] = int(job.get("attempt") or 1) + 1
+            message = f"Getatext 409，已切换 HeroSMS 重新登录重试：{message}"
+        elif self._has_multi_proxy_pool():
+            lower_msg = f"{status} {message}".casefold()
+            if failure_code == "fraud_guard":
+                retryable = True
+                minimum_delay = 10
+            elif failure_code == "rate_limited":
+                retryable = True
+                minimum_delay = 15
+            elif failure_code == "task_failed":
+                if "status=403" in lower_msg or "just a moment" in lower_msg:
+                    failure_code = "proxy_cf_403"
+                    retryable = True
+                    minimum_delay = 5
+                elif "phone_unknown_send" in lower_msg or "短信发送失败" in lower_msg:
+                    failure_code = "phone_unknown_send"
+                    retryable = True
+                    minimum_delay = 8
         can_retry = (
             retryable
             and int(job.get("attempt") or 0) < int(job.get("max_attempts") or 1)
@@ -876,9 +1008,22 @@ class CodexJobManager:
                 ]
                 ready.sort(key=lambda item: (str(item.get("next_retry_at") or ""), str(item.get("created_at") or "")))
                 slots = max(0, int(pipeline.get("concurrency") or 1) - len(inflight))
-                for job in ready[:slots]:
+                default_driver = _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol").strip().lower()
+                cloak_inflight = sum(
+                    1
+                    for active in inflight.values()
+                    if (str(active.get("force_driver") or "").strip().lower() or default_driver) in {"cloak", "cloakbrowser"}
+                )
+                dispatched_count = 0
+                for job in ready:
+                    if dispatched_count >= slots:
+                        break
                     if pipeline.get("stop_requested") or pipeline.get("pause_requested"):
                         break
+                    eff_driver = str(job.get("force_driver") or "").strip().lower() or default_driver
+                    is_cloak_job = eff_driver in {"cloak", "cloakbrowser"}
+                    if is_cloak_job and cloak_inflight >= 1:
+                        continue
                     dispatch_id = self._dispatch_locked(
                         job,
                         mailboxes[job["id"]],
@@ -888,7 +1033,11 @@ class CodexJobManager:
                         "job_id": job["id"],
                         "started_ts": time.time(),
                         "worker_pid": None,
+                        "force_driver": eff_driver,
                     }
+                    if is_cloak_job:
+                        cloak_inflight += 1
+                    dispatched_count += 1
                     changed = True
                 jobs = [self._jobs[job_id] for job_id in job_ids if job_id in self._jobs]
                 all_terminal = bool(jobs) and all(job.get("status") in self._TERMINAL_JOBS for job in jobs)
@@ -912,31 +1061,58 @@ class CodexJobManager:
                 return
 
             try:
-                response = self._result_queue.get(timeout=0.5)
+                first_response = self._result_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if not isinstance(response, dict):
-                continue
-            dispatch_id = str(response.get("dispatch_id") or "")
-            active = inflight.get(dispatch_id)
-            if active is None:
-                continue
-            if str(response.get("kind") or "") == "started":
-                active["worker_pid"] = int(response.get("worker_pid") or 0) or None
-                tracked = self._active_dispatches.get(dispatch_id)
-                if tracked is not None:
-                    tracked["worker_pid"] = active["worker_pid"]
-                continue
-            inflight.pop(dispatch_id, None)
-            self._active_dispatches.pop(dispatch_id, None)
-            job_id = str(active.get("job_id") or "")
-            with self._lock:
-                pipeline = self._pipelines.get(pipeline_id)
-                job = self._jobs.get(job_id)
-                if pipeline is None or job is None or str(job.get("status") or "") != "running":
+            responses = [first_response]
+            while len(responses) < 32:
+                try:
+                    responses.append(self._result_queue.get_nowait())
+                except queue.Empty:
+                    break
+            completed_batch: list[tuple[str, dict[str, Any]]] = []
+            for response in responses:
+                if not isinstance(response, dict):
                     continue
-                self._handle_result_locked(job, response, pipeline)
-                self._persist_locked()
+                dispatch_id = str(response.get("dispatch_id") or "")
+                active = inflight.get(dispatch_id)
+                if active is None:
+                    continue
+                if str(response.get("kind") or "") == "started":
+                    active["worker_pid"] = int(response.get("worker_pid") or 0) or None
+                    tracked = self._active_dispatches.get(dispatch_id)
+                    if tracked is not None:
+                        tracked["worker_pid"] = active["worker_pid"]
+                    continue
+                if str(response.get("kind") or "") == "stage":
+                    stage_text = str(response.get("stage") or "").strip()[:80]
+                    if stage_text:
+                        with self._lock:
+                            running_job = self._jobs.get(str(active.get("job_id") or ""))
+                            if running_job is not None and str(running_job.get("status") or "") == "running":
+                                running_job["stage"] = stage_text
+                                running_job["message"] = (
+                                    f"{stage_text}（第 {running_job.get('attempt', 1)}/{running_job.get('max_attempts', 1)} 次）"
+                                )
+                    continue
+                inflight.pop(dispatch_id, None)
+                self._active_dispatches.pop(dispatch_id, None)
+                job_id = str(active.get("job_id") or "")
+                completed_batch.append((job_id, response))
+            if completed_batch:
+                with self._lock:
+                    pipeline = self._pipelines.get(pipeline_id)
+                    if pipeline is None:
+                        continue
+                    persisted = False
+                    for job_id, response in completed_batch:
+                        job = self._jobs.get(job_id)
+                        if job is None or str(job.get("status") or "") != "running":
+                            continue
+                        self._handle_result_locked(job, response, pipeline)
+                        persisted = True
+                    if persisted:
+                        self._persist_locked()
 
     def pause_pipeline(self, pipeline_id: str) -> bool:
         """Pause future dispatches while allowing already-running jobs to finish."""

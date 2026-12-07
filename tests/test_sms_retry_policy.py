@@ -131,6 +131,36 @@ def test_global_retry_limit_wins_over_reason_limit() -> None:
     assert decision.action is RetryAction.STOP
 
 
+@pytest.mark.parametrize(
+    ("body", "status", "upstream_reason", "expected"),
+    [
+        (
+            '{"error":{"message":"Your sign-in session is no longer valid. '
+            'Please start over to continue.","code":"invalid_state"}}',
+            409,
+            "send_rejected",
+            SmsFailure.SESSION_INVALID,
+        ),
+        ("invalid_state", 409, "", SmsFailure.SESSION_INVALID),
+    ],
+)
+def test_invalid_state_stops_without_burning_more_numbers(
+    body: str,
+    status: int,
+    upstream_reason: str,
+    expected: SmsFailure,
+) -> None:
+    assert classify_send_failure(body, status, upstream_reason) is expected
+    decision = decide_retry(
+        expected,
+        occurrence=1,
+        total_attempts=1,
+        max_attempts=10,
+    )
+    assert decision.action is RetryAction.STOP
+    assert "人工" in decision.message
+
+
 def test_retry_decision_message_does_not_contain_sensitive_input() -> None:
     decision = decide_retry(
         SmsFailure.FRAUD_GUARD,

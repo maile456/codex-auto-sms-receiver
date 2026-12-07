@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import gzip
+import hmac
 import ipaddress
 import io
 import json
 import base64
+import os
 import re
+import secrets
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, redirect, render_template, request, send_file, url_for
+from flask import Flask, jsonify, redirect, render_template, request, send_file, session, url_for
 
 from .artifact_store import ArtifactStore, _redact_log_text
 from .codex_quota import (
@@ -84,15 +88,51 @@ def create_app(
     quota_store=None,
     **_legacy,
 ) -> Flask:
-    if not _is_loopback_host(settings.host):
+    def _configured_auth_code() -> str:
+        env_val = str(os.getenv("WEBUI_AUTH_CODE") or "").strip()
+        if env_val:
+            return env_val
+        env_file = Path(settings.project_root) / ".env"
+        if env_file.is_file():
+            try:
+                from dotenv import dotenv_values
+
+                return str(dotenv_values(env_file).get("WEBUI_AUTH_CODE") or "").strip()
+            except Exception:
+                return ""
+        return ""
+
+    auth_code = _configured_auth_code()
+    if not auth_code and not _is_loopback_host(settings.host):
         raise ValueError("未启用控制台登录，WEBUI_HOST 必须是本机回环地址")
+
+    def _sensitive_access_allowed() -> bool:
+        if _is_loopback_host(settings.host):
+            return True
+        return bool(auth_code and session.get("webui_authenticated") is True)
     app = Flask(
         __name__,
         template_folder=str(settings.project_root / "templates"),
         static_folder=None,
     )
+    session_secret = str(os.getenv("WEBUI_SESSION_SECRET") or "").strip()
+    if not session_secret:
+        secret_file = Path(settings.data_dir) / ".session_secret"
+        try:
+            if secret_file.is_file():
+                session_secret = secret_file.read_text(encoding="utf-8").strip()
+            if not session_secret:
+                session_secret = secrets.token_hex(32)
+                secret_file.parent.mkdir(parents=True, exist_ok=True)
+                secret_file.write_text(session_secret + "\n", encoding="utf-8")
+        except OSError:
+            session_secret = secrets.token_hex(32)
+    app.secret_key = session_secret
     app.config.update(
         MAX_CONTENT_LENGTH=32 * 1024,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        PERMANENT_SESSION_LIFETIME=timedelta(days=7),
     )
     mailbox_store = mailbox_store or MailboxStore(settings.data_dir)
     sms_config_store = sms_config_store or SmsConfigStore(settings.project_root / ".env")
@@ -141,6 +181,7 @@ def create_app(
             "has_log",
             "log_count",
             "has_credential",
+            "force_driver",
         )
         public = {key: job.get(key) for key in allowed if key in job}
         public["updated_at"] = _task_observed(job)
@@ -195,9 +236,10 @@ def create_app(
             row["credential_account_hint"] = (credential or {}).get("account_hint")
             if credential and not row.get("phone_number") and callable(phone_lookup):
                 verified = phone_lookup(str(row.get("id") or "")) or {}
-                row["phone_verified"] = bool(verified.get("phone_number"))
-                row["phone_number"] = str(verified.get("phone_number") or "")
-                row["phone_verified_at"] = verified.get("phone_verified_at")
+                if verified.get("phone_number"):
+                    row["phone_verified"] = True
+                    row["phone_number"] = str(verified.get("phone_number") or "")
+                    row["phone_verified_at"] = verified.get("phone_verified_at")
             recent = latest_jobs.get(email_key)
             row["recent_task"] = _safe_recent_task((recent or {}).get("job"))
         return rows
@@ -298,12 +340,78 @@ def create_app(
             "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
+        if (
+            not response.direct_passthrough
+            and response.status_code == 200
+            and "Content-Encoding" not in response.headers
+            and "gzip" in str(request.headers.get("Accept-Encoding") or "").lower()
+            and response.mimetype in {"text/html", "application/json", "text/plain", "text/css", "application/javascript"}
+        ):
+            raw = response.get_data()
+            if len(raw) >= 1024:
+                compressed = gzip.compress(raw, compresslevel=5)
+                if len(compressed) < len(raw):
+                    response.set_data(compressed)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.headers["Content-Length"] = str(len(compressed))
+                    vary = response.headers.get("Vary")
+                    if not vary:
+                        response.headers["Vary"] = "Accept-Encoding"
+                    elif "accept-encoding" not in vary.lower():
+                        response.headers["Vary"] = f"{vary}, Accept-Encoding"
         return response
 
+    def _safe_next_url(candidate: str) -> str:
+        text = str(candidate or "").strip()
+        if text.startswith("/") and not text.startswith("//"):
+            return text
+        return "/"
+
+    @app.before_request
+    def _require_admin_auth():
+        if not auth_code:
+            return None
+        path = request.path or "/"
+        if path in {"/health", "/login", "/logout"}:
+            return None
+        if session.get("webui_authenticated") is True:
+            return None
+        if path.startswith("/api/"):
+            return jsonify({"ok": False, "error": "请先登录管理员控制台"}), 401
+        return redirect(url_for("login_view", next=path), code=303)
+
     @app.route("/login", methods=["GET", "POST"])
+    def login_view():
+        if not auth_code:
+            return redirect(url_for("index"), code=303)
+        next_url = _safe_next_url(
+            request.values.get("next") or request.args.get("next") or "/"
+        )
+        if request.method == "GET":
+            if session.get("webui_authenticated") is True:
+                return redirect(next_url, code=303)
+            return render_template("admin_login.html", error="", next_url=next_url)
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+            submitted = str(data.get("password") or "")
+        else:
+            submitted = str(request.form.get("password") or "")
+        if submitted and hmac.compare_digest(submitted, auth_code):
+            session.permanent = True
+            session["webui_authenticated"] = True
+            if request.is_json:
+                return jsonify({"ok": True, "next": next_url})
+            return redirect(next_url, code=303)
+        if request.is_json:
+            return jsonify({"ok": False, "error": "管理员密码错误"}), 401
+        return render_template("admin_login.html", error="管理员密码错误", next_url=next_url), 401
+
     @app.route("/logout", methods=["GET", "POST"])
-    def legacy_auth_redirect():
-        return redirect(url_for("index"), code=303)
+    def logout_view():
+        session.clear()
+        if not auth_code:
+            return redirect(url_for("index"), code=303)
+        return redirect(url_for("login_view"), code=303)
 
     @app.get("/health")
     def health():
@@ -393,7 +501,7 @@ def create_app(
 
     @app.post("/api/accounts/<account_id>/material/reveal")
     def reveal_account_material(account_id: str):
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "原始账号素材仅允许从本机 WebUI 查看"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:
@@ -406,7 +514,7 @@ def create_app(
 
     @app.get("/api/accounts/<account_id>/code-url/open")
     def open_account_code_url(account_id: str):
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "取码 URL 仅允许从本机 WebUI 打开"}), 403
         account = mailbox_store.get_secret(account_id=account_id)
         if account is None:
@@ -465,6 +573,170 @@ def create_app(
                 }
             ), 502
         return jsonify({"ok": True, "provider": "hero", "balance": balance})
+
+    @app.get("/api/getatext/balance")
+    def get_getatext_balance():
+        from .getatext_sms import GetatextSmsAdapter, GetatextSmsError
+
+        api_key = sms_config_store.reveal_credential("getatext")
+        if not api_key:
+            return jsonify({"ok": False, "error": "Getatext API Key 尚未配置"}), 409
+        cfg = sms_config_store.snapshot()
+        service_name = str(cfg.get("getatext_service") or "chatgpt").strip().lower() or "chatgpt"
+        adapter = GetatextSmsAdapter(
+            api_key,
+            service=service_name,
+            proxy_url=str(cfg.get("proxy_pool") or ""),
+        )
+        import requests as _requests
+
+        http = _requests.Session()
+        try:
+            me = adapter.get_me(http)
+            service_info = None
+            try:
+                prices_resp = adapter.get_prices(http)
+                for item in prices_resp.get("prices") or []:
+                    if isinstance(item, dict) and str(item.get("api_name") or "").strip().lower() == service_name:
+                        service_info = {
+                            "service_name": item.get("service_name"),
+                            "api_name": item.get("api_name"),
+                            "price": item.get("price"),
+                            "stock": item.get("stock"),
+                        }
+                        break
+            except Exception:
+                service_info = None
+        except GetatextSmsError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+        except Exception as exc:
+            return jsonify(
+                {"ok": False, "error": f"Getatext 余额查询失败（{type(exc).__name__}）"}
+            ), 502
+        finally:
+            http.close()
+        return jsonify(
+            {
+                "ok": True,
+                "provider": "getatext",
+                "balance": str(me.get("balance") or ""),
+                "name": str(me.get("name") or ""),
+                "service": service_name,
+                "service_info": service_info,
+            }
+        )
+
+    @app.get("/api/system/self-check")
+    def system_self_check():
+        import email.utils
+        import time as _time
+        import requests as _requests
+
+        cfg = sms_config_store.snapshot()
+        configured_proxy_raw = str(cfg.get("proxy_pool") or "").strip()
+        proxy_list: list[str] = []
+        if configured_proxy_raw.startswith("["):
+            try:
+                parsed_pool = json.loads(configured_proxy_raw)
+                if isinstance(parsed_pool, list):
+                    proxy_list = [str(x).strip() for x in parsed_pool if str(x).strip()]
+            except Exception:
+                proxy_list = []
+        if not proxy_list and configured_proxy_raw and configured_proxy_raw != "[]":
+            proxy_list = [
+                item.strip()
+                for item in re.split(r"[\r\n,;]+", configured_proxy_raw)
+                if item.strip()
+            ]
+        configured_proxy = proxy_list[0] if proxy_list else ""
+        system_proxy = ""
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                server, _ = winreg.QueryValueEx(key, "ProxyServer")
+                if enabled and server:
+                    raw = str(server).strip()
+                    if raw and "://" not in raw:
+                        raw = "http://" + raw
+                    system_proxy = raw
+        except Exception:
+            system_proxy = ""
+
+        clock_diff: float | None = None
+        clock_source = ""
+        proxy_ok: bool | None = None
+        proxy_error = ""
+        proxies = {"http": configured_proxy, "https": configured_proxy} if configured_proxy else None
+        try:
+            resp = _requests.get(
+                "https://getatext.com/",
+                proxies=proxies,
+                timeout=6,
+            )
+            proxy_ok = resp.status_code < 500
+            date_hdr = resp.headers.get("Date")
+            if date_hdr:
+                srv_ts = email.utils.parsedate_to_datetime(date_hdr).timestamp()
+                clock_diff = round(_time.time() - srv_ts, 2)
+                clock_source = "getatext.com"
+        except Exception as exc:
+            proxy_ok = False
+            proxy_error = type(exc).__name__
+
+        provider = str(cfg.get("provider") or "hero")
+        sms_ready = bool(
+            cfg.get("getatext_credential_configured")
+            if provider == "getatext"
+            else (cfg.get("credential_configured") and cfg.get("countries"))
+        )
+        return jsonify(
+            {
+                "ok": True,
+                "provider": provider,
+                "sms_ready": sms_ready,
+                "configured_proxy": configured_proxy,
+                "system_proxy": system_proxy,
+                "proxy_ok": proxy_ok,
+                "proxy_error": proxy_error,
+                "clock_diff_seconds": clock_diff,
+                "clock_ok": (abs(clock_diff) <= 2.5) if clock_diff is not None else None,
+                "clock_source": clock_source,
+            }
+        )
+
+    @app.get("/api/accounts/<account_id>/totp")
+    def get_account_totp(account_id: str):
+        import time as _time
+        from .totp_auth import current_totp
+
+        account = mailbox_store.get_secret(account_id=account_id)
+        if account is None:
+            return jsonify({"ok": False, "error": "账号不存在"}), 404
+        if str(account.get("source") or "") != "password_totp":
+            return jsonify({"ok": False, "error": "该账号不是密码 + 2FA 类型"}), 400
+        secret = str(account.get("totp_secret") or "").strip()
+        if not secret:
+            return jsonify({"ok": False, "error": "该账号缺少 2FA 密钥"}), 400
+        now_ts = _time.time()
+        try:
+            code = current_totp(secret, now=now_ts, min_valid_seconds=0)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        remaining = max(1, 30 - int(now_ts % 30))
+        return jsonify(
+            {
+                "ok": True,
+                "email": str(account.get("email") or ""),
+                "code": code,
+                "remaining_seconds": remaining,
+                "period": 30,
+            }
+        )
 
     @app.route("/api/hero-sms/prices", methods=["GET", "POST"])
     def get_hero_sms_prices():
@@ -584,7 +856,7 @@ def create_app(
 
     @app.get("/api/artifacts/sms-stats")
     def sms_statistics():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "接码统计仅允许从本机监听的 WebUI 查看"}), 403
         try:
             result = artifact_store.sms_statistics()
@@ -630,7 +902,7 @@ def create_app(
         return jsonify({"ok": True, **payload})
 
     def _download_guard():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感文件仅允许从本机监听的 WebUI 下载"}), 403
         if str(request.args.get("confirmed") or "").lower() not in {"1", "true"}:
             return jsonify({"ok": False, "error": "下载前必须明确确认"}), 400
@@ -702,7 +974,7 @@ def create_app(
 
     @app.get("/api/artifacts/logs/<artifact_id>/content")
     def view_log_content(artifact_id: str):
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "日志内容仅允许从本机监听的 WebUI 查看"}), 403
         try:
             offset = int(request.args.get("offset", "0"))
@@ -728,7 +1000,7 @@ def create_app(
 
     @app.get("/api/logs/timeline")
     def view_log_timeline():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "日志时间线仅允许从本机监听的 WebUI 查看"}), 403
         try:
             offset = int(request.args.get("offset", "0"))
@@ -1098,7 +1370,7 @@ def create_app(
     @app.post("/api/accounts/<account_id>/formats/reveal")
     def reveal_account_formats(account_id: str):
         """Return on-demand previews for every format available to one account."""
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "账号格式仅允许从本机 WebUI 查看"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:
@@ -1186,6 +1458,9 @@ def create_app(
 
     metadata_executor = ThreadPoolExecutor(
         max_workers=3, thread_name_prefix="codex-metadata"
+    )
+    seller_batch_executor = ThreadPoolExecutor(
+        max_workers=10, thread_name_prefix="codex-seller-batch"
     )
     metadata_schedule_lock = threading.Lock()
     metadata_scheduled: set[str] = set()
@@ -1351,11 +1626,13 @@ def create_app(
                 return account_id, quota_store.record_error(account_id, exc)
 
         results = {}
-        with ThreadPoolExecutor(max_workers=min(5, len(normalized))) as executor:
-            futures = [executor.submit(refresh_one, account_id) for account_id in normalized]
-            for future in as_completed(futures):
-                account_id, result = future.result()
-                results[account_id] = result
+        futures = [
+            seller_batch_executor.submit(refresh_one, account_id)
+            for account_id in normalized
+        ]
+        for future in as_completed(futures):
+            account_id, result = future.result()
+            results[account_id] = result
         relogin_ids, relogin_pipeline, relogin_error = _queue_failed_token_relogins(
             normalized, results
         )
@@ -1395,11 +1672,13 @@ def create_app(
                 return account_id, quota_store.record_subscription_error(account_id, exc)
 
         results = {}
-        with ThreadPoolExecutor(max_workers=min(5, len(normalized))) as executor:
-            futures = [executor.submit(refresh_one, account_id) for account_id in normalized]
-            for future in as_completed(futures):
-                account_id, result = future.result()
-                results[account_id] = result
+        futures = [
+            seller_batch_executor.submit(refresh_one, account_id)
+            for account_id in normalized
+        ]
+        for future in as_completed(futures):
+            account_id, result = future.result()
+            results[account_id] = result
         relogin_ids, relogin_pipeline, relogin_error = _queue_failed_token_relogins(
             normalized, results
         )
@@ -1436,7 +1715,7 @@ def create_app(
 
     @app.post("/api/seller/export")
     def export_inventory_accounts():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "账号库存仅允许从本机 WebUI 导出"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:
@@ -1613,7 +1892,7 @@ def create_app(
 
     @app.post("/api/artifacts/credentials/selected.zip")
     def download_selected_credentials():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感文件仅允许从本机监听的 WebUI 下载"}), 403
         try:
             rows = _selected_credential_files(request.get_json(silent=True))
@@ -1623,7 +1902,7 @@ def create_app(
 
     @app.post("/api/artifacts/credentials/selected/export")
     def export_selected_credentials():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感文件仅允许从本机监听的 WebUI 下载"}), 403
         data = request.get_json(silent=True)
         try:
@@ -1650,7 +1929,7 @@ def create_app(
 
     @app.delete("/api/artifacts/credentials/selected")
     def delete_selected_credentials():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感文件仅允许从本机 WebUI 管理"}), 403
         data = request.get_json(silent=True)
         try:
@@ -1675,9 +1954,317 @@ def create_app(
             return blocked
         return _zip_download(artifact_store.log_files(), filename="codex-logs.zip")
 
+    @app.get("/api/accounts/<account_id>/latest-log")
+    def account_latest_log(account_id: str):
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "日志内容仅允许在已鉴权或本机 WebUI 查看"}), 403
+        account = mailbox_store.get_secret(account_id=account_id)
+        if account is None:
+            return jsonify({"ok": False, "error": "账号不存在"}), 404
+        aid = str(account.get("id") or account_id).strip()
+        log_dir = Path(settings.log_dir)
+        matches = sorted(
+            log_dir.glob(f"codex-{aid}-*.log"),
+            key=lambda p: p.stat().st_mtime if p.is_file() else 0,
+            reverse=True,
+        )
+        if not matches:
+            return jsonify({"ok": True, "has_log": False, "filename": "", "lines": [], "email": account.get("email")})
+        latest = matches[0]
+        try:
+            raw_lines = latest.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return jsonify({"ok": False, "error": f"读取日志失败：{exc}"}), 500
+        tail = [_redact_log_text(line) for line in raw_lines[-200:]]
+        return jsonify(
+            {
+                "ok": True,
+                "has_log": True,
+                "email": account.get("email"),
+                "filename": latest.name,
+                "total_lines": len(raw_lines),
+                "lines": tail,
+            }
+        )
+
+    @app.get("/api/sms-balances")
+    def sms_balances_summary():
+        cfg = sms_config_store.snapshot()
+        proxy_raw = str(cfg.get("proxy_pool") or "").strip()
+        proxy_url = ""
+        if proxy_raw.startswith("["):
+            try:
+                parsed = json.loads(proxy_raw)
+                if isinstance(parsed, list) and parsed:
+                    proxy_url = str(parsed[0]).strip()
+            except Exception:
+                proxy_url = ""
+        elif proxy_raw:
+            proxy_url = proxy_raw.splitlines()[0].split(",")[0].strip()
+
+        def _query_getatext():
+            key = sms_config_store.reveal_credential("getatext")
+            if not key:
+                return {"configured": False, "balance": None, "error": ""}
+            import requests as _req
+            from .getatext_sms import GetatextSmsAdapter
+
+            sess = _req.Session()
+            try:
+                adapter = GetatextSmsAdapter(key, service=str(cfg.get("getatext_service") or "chatgpt"), proxy_url=proxy_url)
+                me = adapter.get_me(sess)
+                bal = me.get("balance")
+                return {"configured": True, "balance": str(bal) if bal is not None else None, "error": ""}
+            except Exception as exc:
+                return {"configured": True, "balance": None, "error": str(exc)[:100]}
+            finally:
+                sess.close()
+
+        def _query_hero():
+            key = sms_config_store.reveal_credential("hero")
+            if not key:
+                return {"configured": False, "balance": None, "error": ""}
+            import requests as _req
+            from .hero_sms import HeroSmsAdapter
+
+            sess = _req.Session()
+            try:
+                adapter = HeroSmsAdapter(key, proxy_url=proxy_url)
+                raw = adapter.request(sess, {"action": "getBalance"})
+                bal = str(raw).split(":", 1)[1].strip() if ":" in str(raw) else str(raw).strip()
+                return {"configured": True, "balance": bal, "error": ""}
+            except Exception as exc:
+                return {"configured": True, "balance": None, "error": str(exc)[:100]}
+            finally:
+                sess.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_gt = pool.submit(_query_getatext)
+            f_hero = pool.submit(_query_hero)
+            try:
+                gt_res = f_gt.result(timeout=10)
+            except Exception as exc:
+                gt_res = {"configured": True, "balance": None, "error": type(exc).__name__}
+            try:
+                hero_res = f_hero.result(timeout=10)
+            except Exception as exc:
+                hero_res = {"configured": True, "balance": None, "error": type(exc).__name__}
+        return jsonify({"ok": True, "getatext": gt_res, "hero": hero_res})
+
+    @app.post("/api/proxy-pool/probe")
+    def probe_proxy_pool():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "代理测活仅允许在已鉴权或本机 WebUI 执行"}), 403
+        cfg = sms_config_store.snapshot()
+        raw = str(cfg.get("proxy_pool") or "").strip()
+        proxies: list[str] = []
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    proxies = [str(x).strip() for x in parsed if str(x).strip() and "://" in str(x)]
+            except Exception:
+                proxies = []
+        if not proxies and raw:
+            for line in raw.splitlines():
+                for part in line.split(","):
+                    item = part.strip().strip('"').strip("'")
+                    if item and "://" in item:
+                        proxies.append(item)
+        if not proxies:
+            return jsonify({"ok": True, "total": 0, "healthy": 0, "dead": 0, "items": []})
+
+        import time as _time
+        import requests as _req
+
+        def _probe_one(proxy_url: str) -> dict:
+            t0 = _time.monotonic()
+            sess = _req.Session()
+            try:
+                resp = sess.get(
+                    "http://ip-api.com/json?fields=status,countryCode,city,query",
+                    proxies={"http": proxy_url, "https": proxy_url},
+                    timeout=6,
+                )
+                ms = int((_time.monotonic() - t0) * 1000)
+                if resp.status_code == 200:
+                    d = resp.json()
+                    if d.get("status") == "success":
+                        return {
+                            "proxy": proxy_url,
+                            "ok": True,
+                            "latency_ms": ms,
+                            "ip": str(d.get("query") or ""),
+                            "country": str(d.get("countryCode") or ""),
+                            "city": str(d.get("city") or ""),
+                            "error": "",
+                        }
+                return {"proxy": proxy_url, "ok": False, "latency_ms": ms, "ip": "", "country": "", "city": "", "error": f"HTTP {resp.status_code}"}
+            except Exception as exc:
+                ms = int((_time.monotonic() - t0) * 1000)
+                return {"proxy": proxy_url, "ok": False, "latency_ms": ms, "ip": "", "country": "", "city": "", "error": type(exc).__name__}
+            finally:
+                sess.close()
+
+        with ThreadPoolExecutor(max_workers=min(12, len(proxies))) as pool:
+            items = list(pool.map(_probe_one, proxies))
+        healthy = sum(1 for item in items if item["ok"])
+        return jsonify(
+            {
+                "ok": True,
+                "total": len(items),
+                "healthy": healthy,
+                "dead": len(items) - healthy,
+                "items": items,
+            }
+        )
+
+    @app.post("/api/proxy-pool/prune")
+    def prune_proxy_pool():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "代理配置仅允许在已鉴权或本机 WebUI 修改"}), 403
+        data = request.get_json(silent=True) or {}
+        raw_list = data.get("healthy_proxies") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list):
+            return jsonify({"ok": False, "error": "缺少 healthy_proxies 列表"}), 400
+        cleaned = [
+            str(item).strip()
+            for item in raw_list
+            if isinstance(item, str)
+            and str(item).strip().startswith(("http://", "https://", "socks5://", "socks5h://"))
+        ]
+        if not cleaned:
+            return jsonify({"ok": False, "error": "没有可保留的健康代理节点"}), 400
+        new_val = json.dumps(cleaned, ensure_ascii=False)
+        env_path = settings.project_root / ".env"
+        try:
+            lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.is_file() else []
+            updated = False
+            out: list[str] = []
+            for line in lines:
+                if line.startswith("PROXY_POOL="):
+                    out.append(f"PROXY_POOL={new_val}")
+                    updated = True
+                else:
+                    out.append(line)
+            if not updated:
+                out.append(f"PROXY_POOL={new_val}")
+            env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+            os.environ["PROXY_POOL"] = new_val
+        except OSError as exc:
+            return jsonify({"ok": False, "error": f"写入 .env 失败：{exc}"}), 500
+        return jsonify({"ok": True, "count": len(cleaned), "proxy_pool": new_val})
+
+    @app.get("/api/driver-config")
+    def get_driver_config():
+        env_path = settings.project_root / ".env"
+        vals: dict[str, str] = {}
+        try:
+            if env_path.is_file():
+                for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#") or "=" not in stripped:
+                        continue
+                    k, v = stripped.split("=", 1)
+                    vals[k.strip()] = v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+        driver = (vals.get("CODEX_OAUTH_DRIVER") or os.getenv("CODEX_OAUTH_DRIVER") or "protocol").strip().lower()
+        if driver not in {"protocol", "cloak", "roxy"}:
+            driver = "protocol"
+        cloak_headless_raw = (vals.get("CLOAK_HEADLESS") or os.getenv("CLOAK_HEADLESS") or "True").strip().lower()
+        cloak_headless = cloak_headless_raw not in {"0", "false", "no", "off"}
+        auto_cloak_raw = (vals.get("AUTO_CLOAK_FALLBACK_ON_409") or os.getenv("AUTO_CLOAK_FALLBACK_ON_409") or "0").strip().lower()
+        auto_cloak_on_409 = auto_cloak_raw in {"1", "true", "yes", "on"}
+        roxy_token = vals.get("ROXY_API_TOKEN") or os.getenv("ROXY_API_TOKEN") or ""
+
+        def _mod_ready(name: str) -> bool:
+            try:
+                __import__(name)
+                return True
+            except Exception:
+                return False
+
+        return jsonify(
+            {
+                "ok": True,
+                "driver": driver,
+                "cloak_headless": cloak_headless,
+                "auto_cloak_on_409": auto_cloak_on_409,
+                "roxy_api_base": vals.get("ROXY_API_BASE") or os.getenv("ROXY_API_BASE") or "http://127.0.0.1:50100",
+                "roxy_token_configured": bool(roxy_token.strip()),
+                "roxy_workspace_id": vals.get("ROXY_WORKSPACE_ID") or os.getenv("ROXY_WORKSPACE_ID") or "",
+                "roxy_project_id": vals.get("ROXY_PROJECT_ID") or os.getenv("ROXY_PROJECT_ID") or "",
+                "deps": {
+                    "cloakbrowser": _mod_ready("cloakbrowser"),
+                    "playwright": _mod_ready("playwright"),
+                    "selenium": _mod_ready("selenium"),
+                },
+            }
+        )
+
+    @app.post("/api/driver-config")
+    def save_driver_config():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "驱动配置仅允许在已鉴权或本机 WebUI 修改"}), 403
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请提交 JSON 对象"}), 400
+        if any(
+            str(job.get("status") or "") in {"queued", "running", "retry_wait"}
+            for job in codex_manager.list_jobs()
+        ):
+            return jsonify({"ok": False, "error": "Codex OAuth 任务运行中，请结束后再切换驱动"}), 409
+        driver = str(data.get("driver") or "protocol").strip().lower()
+        if driver not in {"protocol", "cloak", "roxy"}:
+            return jsonify({"ok": False, "error": "不支持的驱动模式，可选 protocol / cloak / roxy"}), 400
+        updates: dict[str, str] = {
+            "CODEX_OAUTH_DRIVER": driver,
+            "CLOAK_HEADLESS": "True" if bool(data.get("cloak_headless", True)) else "False",
+        }
+        if "auto_cloak_on_409" in data:
+            updates["AUTO_CLOAK_FALLBACK_ON_409"] = "1" if bool(data.get("auto_cloak_on_409")) else "0"
+        roxy_base = str(data.get("roxy_api_base") or "").strip()
+        if roxy_base:
+            updates["ROXY_API_BASE"] = roxy_base
+        roxy_ws = str(data.get("roxy_workspace_id") or "").strip()
+        if roxy_ws:
+            updates["ROXY_WORKSPACE_ID"] = roxy_ws
+        roxy_proj = str(data.get("roxy_project_id") or "").strip()
+        if roxy_proj:
+            updates["ROXY_PROJECT_ID"] = roxy_proj
+        roxy_token = str(data.get("roxy_api_token") or "").strip()
+        if roxy_token:
+            updates["ROXY_API_TOKEN"] = roxy_token
+        elif bool(data.get("clear_roxy_token")):
+            updates["ROXY_API_TOKEN"] = ""
+
+        env_path = settings.project_root / ".env"
+        try:
+            lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.is_file() else []
+            seen: set[str] = set()
+            out: list[str] = []
+            for line in lines:
+                if "=" in line and not line.strip().startswith("#"):
+                    k = line.split("=", 1)[0].strip()
+                    if k in updates:
+                        out.append(f"{k}={updates[k]}")
+                        seen.add(k)
+                        continue
+                out.append(line)
+            for k, v in updates.items():
+                if k not in seen:
+                    out.append(f"{k}={v}")
+            env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+            for k, v in updates.items():
+                os.environ[k] = v
+        except OSError as exc:
+            return jsonify({"ok": False, "error": f"无法写入 .env：{exc}"}), 500
+        return get_driver_config()
+
     @app.post("/api/sms-config")
     def save_sms_config():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感短信凭证仅允许在本机监听模式下保存"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
@@ -1704,7 +2291,7 @@ def create_app(
 
     @app.post("/api/sms-config/reveal")
     def reveal_sms_credential():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感短信凭证仅允许在本机监听模式下显示"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:
@@ -1719,7 +2306,7 @@ def create_app(
 
     @app.post("/api/accounts/selected/export")
     def export_selected_accounts():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "账号素材仅允许从本机监听的 WebUI 下载"}), 403
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or data.get("confirmed") is not True:
@@ -1746,7 +2333,7 @@ def create_app(
 
     @app.post("/api/accounts/phone-unverified/export")
     def export_phone_unverified_accounts():
-        if not _is_loopback_host(settings.host):
+        if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "未接码账号素材仅允许从本机 WebUI 导出"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:

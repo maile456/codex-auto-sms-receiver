@@ -35,7 +35,7 @@ def test_submit_mfa_totp_uses_current_factor_schema(monkeypatch):
     project_root = Path(__file__).resolve().parents[1]
     settings = SimpleNamespace(project_root=project_root, data_dir=project_root / "data")
     codex_oauth = upstream_bridge._ensure_upstream_imports(settings)
-    captured = {}
+    calls: list[dict] = []
 
     class FakeResponse:
         status_code = 200
@@ -45,7 +45,7 @@ def test_submit_mfa_totp_uses_current_factor_schema(monkeypatch):
             return {"ok": True}
 
     def fake_post_json(session, url, payload, **kwargs):
-        captured.update(url=url, payload=payload, kwargs=kwargs)
+        calls.append({"url": url, "payload": payload, "kwargs": kwargs})
         return FakeResponse()
 
     monkeypatch.setattr(codex_oauth, "request_sentinel_token", lambda *_: object())
@@ -59,14 +59,25 @@ def test_submit_mfa_totp_uses_current_factor_schema(monkeypatch):
     result = codex_oauth._submit_mfa_totp(object(), "123456", "factor-test")
 
     assert result == {"ok": True}
-    assert captured["url"] == "https://auth.openai.com/api/accounts/mfa/verify"
-    assert captured["payload"] == {
+    # 真实浏览器在提交验证码前先 issue_challenge；缺这步会得到 invalid_state（页面 add_phone 但发号 409）
+    assert [call["url"] for call in calls] == [
+        "https://auth.openai.com/api/accounts/mfa/issue_challenge",
+        "https://auth.openai.com/api/accounts/mfa/verify",
+    ]
+    issue_call, verify_call = calls
+    assert issue_call["payload"] == {
+        "id": "factor-test",
+        "type": "totp",
+        "force_fresh_challenge": False,
+    }
+    assert issue_call["kwargs"] == {"referer": "https://auth.openai.com/"}
+    assert verify_call["payload"] == {
         "id": "factor-test",
         "type": "totp",
         "code": "123456",
     }
-    assert captured["kwargs"] == {
-        "referer": "https://auth.openai.com/mfa",
+    assert verify_call["kwargs"] == {
+        "referer": "https://auth.openai.com/",
         "sentinel_header": "sentinel-test",
         "so_header": "sentinel-so-test",
     }
@@ -86,6 +97,7 @@ def test_run_codex_only_passes_custom_email_otp_provider(monkeypatch):
             calls["otp"] = otp_provider(email, 123.0)
             return {"ok": True, "status": "success", "file_path": "credential.json"}
 
+    monkeypatch.setenv("SMS_PROVIDER", "hero")
     monkeypatch.setattr(upstream_bridge, "_ensure_upstream_imports", lambda settings: FakeCodex())
     monkeypatch.setattr(
         upstream_bridge,
@@ -259,6 +271,7 @@ def test_run_codex_only_passes_password_and_local_totp_without_mailbox(monkeypat
             )
             return {"ok": True, "status": "success", "file_path": "credential.json"}
 
+    monkeypatch.setenv("SMS_PROVIDER", "hero")
     monkeypatch.setattr(upstream_bridge, "_ensure_upstream_imports", lambda settings: FakeCodex())
     monkeypatch.setattr(
         upstream_bridge,
