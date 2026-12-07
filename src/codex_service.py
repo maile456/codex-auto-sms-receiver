@@ -1050,24 +1050,35 @@ class CodexJobManager:
                     self._active_dispatches.pop(dispatch_id, None)
                     changed = True
                 for dispatch_id, active in list(inflight.items()):
-                    if now_ts - float(active.get("started_ts") or now_ts) < timeout_seconds:
+                    elapsed = now_ts - float(active.get("started_ts") or now_ts)
+                    worker_pid = int(active.get("worker_pid") or 0)
+                    startup_stalled = (not worker_pid) and elapsed >= 25
+                    if not startup_stalled and elapsed < timeout_seconds:
                         continue
                     inflight.pop(dispatch_id, None)
                     self._active_dispatches.pop(dispatch_id, None)
                     job = self._jobs.get(str(active.get("job_id") or ""))
-                    worker_pid = int(active.get("worker_pid") or 0)
                     if worker_pid:
                         timed_out_worker_pids.append(worker_pid)
+                    elif startup_stalled:
+                        timed_out_worker_pids.extend(
+                            int(getattr(w, "pid", 0) or 0) for w in self._workers
+                        )
                     if job is None or str(job.get("status") or "") != "running":
                         continue
+                    timeout_msg = (
+                        "任务执行超时：Worker 启动 25 秒内未响应，已自动重建进程重试"
+                        if startup_stalled
+                        else (
+                            f"任务执行超时：单次执行超过 {timeout_seconds} 秒，"
+                            "已终止本轮并释放执行槽位"
+                        )
+                    )
                     self._handle_result_locked(
                         job,
                         {
                             "error_type": "TaskTimeoutError",
-                            "error": (
-                                f"任务执行超时：单次执行超过 {timeout_seconds} 秒，"
-                                "已终止本轮并释放执行槽位"
-                            ),
+                            "error": timeout_msg,
                         },
                         pipeline,
                     )
@@ -1319,20 +1330,60 @@ class CodexJobManager:
             return True
 
     def stop_pipeline(self, pipeline_id: str) -> bool:
+        worker_pids: list[int] = []
+        force_kill = False
+        desired_workers = 1
         with self._lock:
             pipeline = self._pipelines.get(str(pipeline_id or ""))
             if not pipeline or str(pipeline.get("status") or "") not in self._ACTIVE_PIPELINES:
                 return False
+            already_stopping = str(pipeline.get("status") or "") == "stopping"
             pipeline["pause_requested"] = False
             pipeline["stop_requested"] = True
-            pipeline["status"] = "stopping"
-            for job_id in pipeline.get("job_ids") or []:
-                job = self._jobs.get(str(job_id))
-                if job and job.get("status") == "running":
-                    job["stop_requested"] = True
-                    job["message"] = "已停止派发后续任务；当前网络步骤将执行完"
+            if already_stopping:
+                force_kill = True
+                desired_workers = int(pipeline.get("concurrency") or 1)
+                now = _now()
+                for job_id in pipeline.get("job_ids") or []:
+                    job = self._jobs.get(str(job_id))
+                    if job and job.get("status") in {"queued", "retry_wait", "running"}:
+                        job.update(
+                            status="stopped",
+                            stage="已强制停止",
+                            message="用户二次点击强制停止，运行中的 Worker 已终止",
+                            stop_requested=True,
+                            next_retry_at=None,
+                            attempt_deadline_at=None,
+                            attempt_finished_at=now,
+                            finished_at=now,
+                        )
+                        self.mailbox_store.update_codex(
+                            str(job.get("email") or ""),
+                            status="stopped",
+                            message="已强制停止",
+                        )
+                for dispatch_id, active in list(self._active_dispatches.items()):
+                    if str(active.get("pipeline_id") or "") == str(pipeline_id):
+                        wpid = int(active.get("worker_pid") or 0)
+                        if wpid:
+                            worker_pids.append(wpid)
+                        self._active_dispatches.pop(dispatch_id, None)
+                worker_pids.extend(int(getattr(w, "pid", 0) or 0) for w in self._workers)
+                pipeline["status"] = "stopped"
+                pipeline["finished_at"] = now
+            else:
+                pipeline["status"] = "stopping"
+                for job_id in pipeline.get("job_ids") or []:
+                    job = self._jobs.get(str(job_id))
+                    if job and job.get("status") == "running":
+                        job["stop_requested"] = True
+                        job["message"] = "已停止派发后续任务；再次点击可强制立即终止"
             self._persist_locked()
-            return True
+        if force_kill:
+            for wpid in set(p for p in worker_pids if p):
+                self._terminate_worker(wpid)
+            self._ensure_workers(desired_workers)
+        return True
 
     def stop(self, job_id: str) -> bool:
         with self._lock:
