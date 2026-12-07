@@ -162,13 +162,33 @@ import time
 
 
 class _HeroFallbackProvider:
-    """Lightweight Hero-SMS provider used when Getatext hits HTTP 409."""
+    """Lightweight Hero-SMS provider used when Getatext is out of stock or hits HTTP 409."""
 
-    def __init__(self, base_provider: Any, *, api_key: str, country: str, max_price: str, logger: Any):
+    def __init__(
+        self,
+        base_provider: Any,
+        *,
+        api_key: str,
+        country: str,
+        max_price: str,
+        logger: Any,
+        countries: list[str] | None = None,
+    ):
         from src.hero_sms import HeroSmsAdapter
 
         self._base = base_provider
-        self._country = str(country or "52").strip() or "52"
+        parsed_countries: list[str] = []
+        for item in (countries or []):
+            token = str(item or "").strip()
+            if token and token not in parsed_countries:
+                parsed_countries.append(token)
+        primary = str(country or "").strip()
+        if primary and primary not in parsed_countries:
+            parsed_countries.insert(0, primary)
+        if not parsed_countries:
+            parsed_countries = ["54"]
+        self._countries = parsed_countries
+        self._country = parsed_countries[0]
         self._max_price = str(max_price or "0.13").strip() or "0.13"
         self._logger = logger
         self._adapter = HeroSmsAdapter(
@@ -179,29 +199,46 @@ class _HeroFallbackProvider:
         )
 
     def acquire_number(self, http: Any) -> tuple[str, str]:
-        resp = self._adapter.request(
-            http,
-            {
-                "action": "getNumber",
-                "service": "dr",
-                "country": self._country,
-                "maxPrice": self._max_price,
-            },
-        )
-        parts = str(resp or "").strip().split(":")
-        if len(parts) < 3 or parts[0] != "ACCESS_NUMBER":
-            raise self._base.SmsProviderError(
-                f"Hero-SMS unexpected getNumber response: {resp}"
+        last_no_numbers: Exception | None = None
+        for idx, country_id in enumerate(self._countries):
+            try:
+                resp = self._adapter.request(
+                    http,
+                    {
+                        "action": "getNumber",
+                        "service": "dr",
+                        "country": country_id,
+                        "maxPrice": self._max_price,
+                    },
+                )
+            except self._base.SmsNoNumbersError as exc:
+                last_no_numbers = exc
+                self._logger.info(
+                    "[SMS:HeroFallback] country=%s max_price=%s 无可用号码 (%s/%s)",
+                    country_id,
+                    self._max_price,
+                    idx + 1,
+                    len(self._countries),
+                )
+                continue
+            parts = str(resp or "").strip().split(":")
+            if len(parts) < 3 or parts[0] != "ACCESS_NUMBER":
+                raise self._base.SmsProviderError(
+                    f"Hero-SMS unexpected getNumber response: {resp}"
+                )
+            activation_id = parts[1].strip()
+            phone = "".join(ch for ch in parts[2] if ch.isdigit())
+            self._country = country_id
+            self._logger.info(
+                "[SMS:HeroFallback] acquired country=%s max_price=%s activation_id=%s",
+                country_id,
+                self._max_price,
+                activation_id,
             )
-        activation_id = parts[1].strip()
-        phone = "".join(ch for ch in parts[2] if ch.isdigit())
-        self._logger.info(
-            "[SMS:HeroFallback] acquired country=%s max_price=%s activation_id=%s",
-            self._country,
-            self._max_price,
-            activation_id,
-        )
-        return activation_id, phone
+            return activation_id, phone
+        if last_no_numbers is not None:
+            raise last_no_numbers
+        raise self._base.SmsNoNumbersError("Hero-SMS 无可用号码")
 
     def set_status(self, activation_id: str, status: int, http: Any = None) -> None:
         if http is None:
@@ -260,6 +297,36 @@ def _hero_409_fallback_enabled() -> bool:
     )
 
 
+def _hero_no_numbers_fallback_enabled() -> bool:
+    flag = str(os.getenv("SMS_FALLBACK_HERO_ON_NO_NUMBERS", "1") or "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"} and bool(
+        str(os.getenv("HERO_SMS_API_KEY", "") or "").strip()
+    )
+
+
+def _hero_fallback_countries_and_price() -> tuple[list[str], str]:
+    raw_list = (
+        str(os.getenv("HERO_SMS_COUNTRIES", "") or "").strip()
+        or str(os.getenv("SMS_FALLBACK_HERO_COUNTRY", "") or "").strip()
+        or str(os.getenv("HERO_SMS_COUNTRY", "") or "").strip()
+        or str(os.getenv("SMS_COUNTRY", "") or "").strip()
+        or "54"
+    )
+    countries: list[str] = []
+    for token in re.split(r"[,\s;]+", raw_list):
+        token = token.strip()
+        if token and token not in countries:
+            countries.append(token)
+    if not countries:
+        countries = ["54"]
+    max_price = (
+        str(os.getenv("HERO_SMS_MAX_PRICE", "") or "").strip()
+        or str(os.getenv("SMS_FALLBACK_HERO_MAX_PRICE", "") or "").strip()
+        or "0.15"
+    )
+    return countries, max_price
+
+
 def _configured_attempt_limits() -> dict[SmsFailure, int] | None:
     overrides: dict[SmsFailure, int] = {}
     mapping = {
@@ -312,11 +379,22 @@ def _retry_or_stop(
     module._sleep_before_phone_retry(total_attempts, max_attempts)
 
 
-def _stop_for_provider_failure(failure: SmsFailure) -> SmartSmsStop:
+def _provider_display_name(provider_name: str = "") -> str:
+    lowered = str(provider_name or "").strip().lower()
+    if "getatext" in lowered:
+        return "Getatext"
+    return "HeroSMS"
+
+
+def _stop_for_provider_failure(
+    failure: SmsFailure,
+    provider_name: str = "",
+) -> SmartSmsStop:
+    label = _provider_display_name(provider_name)
     messages = {
-        SmsFailure.NO_NUMBERS: "HeroSMS 无可用号码：已扫描配置队列，停止任务",
-        SmsFailure.NO_BALANCE: "HeroSMS 余额不足：停止当前账号任务",
-        SmsFailure.BAD_KEY: "HeroSMS API Key 无效：停止当前账号任务",
+        SmsFailure.NO_NUMBERS: f"{label} 无可用号码：已扫描配置队列，停止任务",
+        SmsFailure.NO_BALANCE: f"{label} 余额不足：停止当前账号任务",
+        SmsFailure.BAD_KEY: f"{label} API Key 无效：停止当前账号任务",
     }
     return SmartSmsStop(failure.value, messages[failure])
 
@@ -351,7 +429,9 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
     hero_fallback_used = False
 
     try:
-        for attempt in range(1, max_attempts + 1):
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
             activation_id: str | None = None
             try:
                 with _terminal_provider_abort_scope():
@@ -504,7 +584,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     http,
                     module.logger,
                 )
-                raise _stop_for_provider_failure(exc.failure)
+                raise _stop_for_provider_failure(exc.failure, active_provider_name)
             except provider.SmsNoNumbersError:
                 _cancel_without_masking(
                     active_provider,
@@ -512,7 +592,31 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     http,
                     module.logger,
                 )
-                raise _stop_for_provider_failure(SmsFailure.NO_NUMBERS)
+                activation_id = None
+                if (
+                    active_provider_name == "getatext"
+                    and not hero_fallback_used
+                    and _hero_no_numbers_fallback_enabled()
+                ):
+                    countries, max_price = _hero_fallback_countries_and_price()
+                    active_provider = _HeroFallbackProvider(
+                        provider,
+                        api_key=str(os.getenv("HERO_SMS_API_KEY", "") or "").strip(),
+                        country=countries[0],
+                        countries=countries,
+                        max_price=max_price,
+                        logger=module.logger,
+                    )
+                    active_provider_name = "hero"
+                    hero_fallback_used = True
+                    attempt = max(0, attempt - 1)
+                    module.logger.warning(
+                        "[Codex] Getatext 暂无可用号码，自动无缝回退 HeroSMS（countries=%s max_price=%s）",
+                        ",".join(countries),
+                        max_price,
+                    )
+                    continue
+                raise _stop_for_provider_failure(SmsFailure.NO_NUMBERS, active_provider_name)
             except provider.SmsNoBalanceError:
                 _cancel_without_masking(
                     active_provider,
@@ -520,7 +624,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     http,
                     module.logger,
                 )
-                raise _stop_for_provider_failure(SmsFailure.NO_BALANCE)
+                raise _stop_for_provider_failure(SmsFailure.NO_BALANCE, active_provider_name)
             except provider.SmsCodeTimeout:
                 _cancel_without_masking(
                     active_provider,
@@ -546,12 +650,36 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 )
                 activation_id = None
                 failure = classify_provider_failure(str(exc))
+                if (
+                    failure is SmsFailure.NO_NUMBERS
+                    and active_provider_name == "getatext"
+                    and not hero_fallback_used
+                    and _hero_no_numbers_fallback_enabled()
+                ):
+                    countries, max_price = _hero_fallback_countries_and_price()
+                    active_provider = _HeroFallbackProvider(
+                        provider,
+                        api_key=str(os.getenv("HERO_SMS_API_KEY", "") or "").strip(),
+                        country=countries[0],
+                        countries=countries,
+                        max_price=max_price,
+                        logger=module.logger,
+                    )
+                    active_provider_name = "hero"
+                    hero_fallback_used = True
+                    attempt = max(0, attempt - 1)
+                    module.logger.warning(
+                        "[Codex] Getatext 暂无可用号码，自动无缝回退 HeroSMS（countries=%s max_price=%s）",
+                        ",".join(countries),
+                        max_price,
+                    )
+                    continue
                 if failure in {
                     SmsFailure.NO_NUMBERS,
                     SmsFailure.NO_BALANCE,
                     SmsFailure.BAD_KEY,
                 }:
-                    raise _stop_for_provider_failure(failure)
+                    raise _stop_for_provider_failure(failure, active_provider_name)
                 _retry_or_stop(
                     module,
                     failure,
