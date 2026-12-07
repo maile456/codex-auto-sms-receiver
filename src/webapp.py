@@ -567,7 +567,8 @@ def create_app(
             failed = sum(
                 1
                 for a in accounts
-                if str(a.get("codex_status") or "").lower() in {"failed", "stopped", "deactivated"}
+                if not a.get("has_credential")
+                and str(a.get("codex_status") or "").lower() in {"failed", "stopped", "deactivated"}
             )
             active = sum(
                 1
@@ -695,7 +696,7 @@ def create_app(
                 return False
             if flt == "success" and not (has_cred or st == "success"):
                 return False
-            if flt == "failed" and st not in {"failed", "stopped", "deactivated"}:
+            if flt == "failed" and (has_cred or st not in {"failed", "stopped", "deactivated"}):
                 return False
             if flt == "active" and st not in {"queued", "running", "retry_wait", "stopping"}:
                 return False
@@ -2296,19 +2297,21 @@ def create_app(
             reverse=True,
         )
         if not matches:
-            return jsonify({"ok": True, "has_log": False, "filename": "", "lines": [], "email": account.get("email")})
-        latest = matches[0]
+            return jsonify({"ok": True, "has_log": False, "filename": "", "files": [], "lines": [], "email": account.get("email")})
+        requested_file = str(request.args.get("file") or "").strip()
+        target_log = next((p for p in matches if p.name == requested_file), matches[0])
         try:
-            raw_lines = latest.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_lines = target_log.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as exc:
             return jsonify({"ok": False, "error": f"读取日志失败：{exc}"}), 500
-        tail = [_redact_log_text(line) for line in raw_lines[-200:]]
+        tail = [_redact_log_text(line) for line in raw_lines[-300:]]
         return jsonify(
             {
                 "ok": True,
                 "has_log": True,
                 "email": account.get("email"),
-                "filename": latest.name,
+                "filename": target_log.name,
+                "files": [p.name for p in matches[:20]],
                 "total_lines": len(raw_lines),
                 "lines": tail,
             }
