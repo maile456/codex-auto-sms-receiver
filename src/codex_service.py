@@ -107,6 +107,9 @@ class CodexJobManager:
         self._active_dispatches: dict[str, dict[str, Any]] = {}
         self._pipeline_threads: dict[str, threading.Thread] = {}
         self._success_callback: Callable[[str, str | None], None] | None = None
+        from .proxy_health import ProxyHealthRouter
+
+        self._proxy_router = ProxyHealthRouter()
         self._load_state()
         self._recover_interrupted()
 
@@ -575,6 +578,15 @@ class CodexJobManager:
             self._workers = [worker for worker in self._workers if worker.is_alive()]
         return terminated
 
+    def _configured_proxy_pool(self) -> list[str]:
+        from .proxy_health import parse_proxy_pool
+
+        raw = _project_env(self.settings.project_root, "PROXY_POOL", "")
+        return parse_proxy_pool(raw)
+
+    def proxy_health_snapshot(self) -> list[dict[str, Any]]:
+        return self._proxy_router.snapshot(self._configured_proxy_pool())
+
     def _dispatch_locked(
         self,
         job: dict[str, Any],
@@ -589,6 +601,14 @@ class CodexJobManager:
         )
         dispatch_id = uuid.uuid4().hex
         attempt_started_at = _now()
+        pool = self._configured_proxy_pool()
+        tried = [str(p) for p in (job.get("tried_proxies") or []) if p]
+        assigned_proxy = self._proxy_router.pick(pool, exclude=tried) if len(pool) >= 2 else (pool[0] if pool else "")
+        if assigned_proxy:
+            job["assigned_proxy"] = assigned_proxy
+            if assigned_proxy not in tried:
+                tried.append(assigned_proxy)
+            job["tried_proxies"] = tried[-10:]
         job.update(
             status="running",
             stage="重新登录刷新凭证" if job.get("reauth") else "登录与授权",
@@ -625,6 +645,7 @@ class CodexJobManager:
                 "reauth": bool(job.get("reauth")),
                 "force_sms_provider": str(job.get("force_sms_provider") or ""),
                 "force_driver": str(job.get("force_driver") or ""),
+                "assigned_proxy": str(job.get("assigned_proxy") or ""),
             }
         )
         self._active_dispatches[dispatch_id] = {
@@ -769,7 +790,10 @@ class CodexJobManager:
         # retain credentials accidentally embedded in an exception message.
         message = _redact_log_text(message)[:500]
 
+        assigned_proxy = str(job.get("assigned_proxy") or "").strip()
         if status == "success":
+            if assigned_proxy:
+                self._proxy_router.record_success(assigned_proxy)
             phone_verified, phone_number = self._phone_status_from_log(job.get("log_path"))
             reauth = bool(job.get("reauth"))
             job.update(
@@ -823,6 +847,23 @@ class CodexJobManager:
             return
 
         failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
+        if assigned_proxy and (
+            failure_code
+            in {
+                "proxy_cf_403",
+                "transient_network",
+                "transient_http",
+                "rate_limited",
+                "phone_rate_limited",
+                "fraud_guard",
+                "task_timeout",
+            }
+            or any(
+                k in message.casefold()
+                for k in ("status=403", "just a moment", "timed out", "timeout", "proxy", "connection", "curl:")
+            )
+        ):
+            self._proxy_router.record_failure(assigned_proxy, f"{failure_code} {message[:120]}")
         auto_cloak_on_409 = (
             failure_code == "session_invalid"
             and not str(job.get("force_driver") or "").strip()

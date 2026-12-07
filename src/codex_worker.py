@@ -105,6 +105,14 @@ def worker_main(settings, task_queue, result_queue) -> None:
     # access tokens may live in the URL path, so never persist these records.
     for logger_name in _SENSITIVE_TRANSPORT_LOGGERS:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
+    # Pre-warm upstream imports once when the reusable worker process boots
+    # so the first task starts executing with zero cold-import delay.
+    try:
+        from .upstream_bridge import _ensure_upstream_imports
+
+        _ensure_upstream_imports(settings)
+    except Exception:
+        pass
     while True:
         task = task_queue.get()
         if task is None:
@@ -140,13 +148,16 @@ def worker_main(settings, task_queue, result_queue) -> None:
             reauth = bool(task.get("reauth"))
             force_sms_provider = str(task.get("force_sms_provider") or "").strip().lower()
             force_driver = str(task.get("force_driver") or "").strip().lower()
+            assigned_proxy = str(task.get("assigned_proxy") or "").strip()
+            proxy_tag = f":{assigned_proxy.rsplit(':', 1)[-1]}" if ":" in assigned_proxy else "-"
             logging.getLogger(__name__).info(
-                "Pipeline worker start: source=%s attempt=%s reauth=%s driver_override=%s sms_override=%s",
+                "Pipeline worker start: source=%s attempt=%s reauth=%s driver_override=%s sms_override=%s proxy_route=%s",
                 mailbox.get("source"),
                 attempt,
                 reauth,
                 force_driver or "-",
                 force_sms_provider or "-",
+                proxy_tag,
             )
             if force_sms_provider:
                 os.environ["CODEX_FORCE_SMS_PROVIDER"] = force_sms_provider
@@ -156,11 +167,16 @@ def worker_main(settings, task_queue, result_queue) -> None:
                 os.environ["CODEX_FORCE_DRIVER"] = force_driver
             else:
                 os.environ.pop("CODEX_FORCE_DRIVER", None)
+            if assigned_proxy:
+                os.environ["CODEX_ASSIGNED_PROXY"] = assigned_proxy
+            else:
+                os.environ.pop("CODEX_ASSIGNED_PROXY", None)
             try:
                 codex_result = run_codex_only(settings, mailbox, reauth=reauth)
             finally:
                 os.environ.pop("CODEX_FORCE_SMS_PROVIDER", None)
                 os.environ.pop("CODEX_FORCE_DRIVER", None)
+                os.environ.pop("CODEX_ASSIGNED_PROXY", None)
             result_queue.put(
                 {
                     "dispatch_id": dispatch_id,
@@ -169,6 +185,8 @@ def worker_main(settings, task_queue, result_queue) -> None:
                     "result": _safe_result(codex_result),
                 }
             )
+            if force_driver == "cloak":
+                return
         except Exception as exc:
             logging.getLogger(__name__).exception("Pipeline worker job failed")
             result_queue.put(

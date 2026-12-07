@@ -81,6 +81,18 @@ def _ensure_upstream_imports(settings: Settings, *, force_sms_provider: str = ""
     import config as upstream_config
 
     upstream_config.reload_all()
+    assigned_proxy = str(os.getenv("CODEX_ASSIGNED_PROXY", "") or "").strip()
+    if assigned_proxy:
+        os.environ["PROXY_POOL"] = assigned_proxy
+        try:
+            from config import proxy as _proxy_cfg_mod
+
+            if hasattr(_proxy_cfg_mod, "PROXY_POOL"):
+                _proxy_cfg_mod.PROXY_POOL = [assigned_proxy]
+        except Exception:
+            pass
+        if hasattr(upstream_config, "PROXY_POOL"):
+            upstream_config.PROXY_POOL = [assigned_proxy]
     driver_override = str(os.getenv("CODEX_FORCE_DRIVER", "") or "").strip().lower()
     effective_driver = (
         driver_override
