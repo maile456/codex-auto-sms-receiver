@@ -648,14 +648,22 @@ def create_app(
             resp.headers["ETag"] = etag
             resp.headers["Cache-Control"] = "no-cache"
             return resp
+        active_jobs = [
+            job
+            for job in payload["codex_jobs"]
+            if str(job.get("status") or "").lower()
+            in {"queued", "running", "retry_wait", "stopping"}
+        ]
         resp = jsonify(
             {
                 "ok": True,
                 "etag": etag,
                 "counts": counts,
                 "codex": payload["codex"],
+                "runtime_config": payload["runtime_config"],
                 "pipeline": payload["pipeline"],
                 "cooldown_retries": payload["cooldown_retries"],
+                "active_jobs": active_jobs,
             }
         )
         resp.headers["ETag"] = etag
