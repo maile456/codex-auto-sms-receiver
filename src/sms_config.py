@@ -212,6 +212,12 @@ class SmsConfigStore:
         "GETATEXT_SERVICE",
         "GETATEXT_MAX_PRICE",
         "PROXY_POOL",
+        # Fallback, retry & runtime limits.
+        "SMS_FALLBACK_HERO_ON_NO_NUMBERS",
+        "SMS_RETRY_FRAUD_GUARD",
+        "SMS_RETRY_SMS_TIMEOUT",
+        "CODEX_JOB_TIMEOUT_SECONDS",
+        "CODEX_PIPELINE_MAX_CONCURRENCY",
     }
 
     def __init__(self, env_path: Path):
@@ -287,6 +293,15 @@ class SmsConfigStore:
             "getatext_max_price": getatext_max_price,
             "getatext_credential_configured": getatext_configured,
             "proxy_pool": values["PROXY_POOL"].strip(),
+            "fallback_hero_on_no_numbers": _stored_boolean(
+                values["SMS_FALLBACK_HERO_ON_NO_NUMBERS"], True
+            ),
+            "retry_fraud_guard": _stored_integer(values["SMS_RETRY_FRAUD_GUARD"], 2),
+            "retry_sms_timeout": _stored_integer(values["SMS_RETRY_SMS_TIMEOUT"], 3),
+            "job_timeout_seconds": _stored_integer(values["CODEX_JOB_TIMEOUT_SECONDS"], 600),
+            "pipeline_max_concurrency": _stored_integer(
+                values["CODEX_PIPELINE_MAX_CONCURRENCY"], 10
+            ),
             "credentials_configured": {
                 "hero": configured,
             },
@@ -457,6 +472,40 @@ class SmsConfigStore:
         if "proxy_pool" in payload:
             updates["PROXY_POOL"] = _single_line(
                 payload.get("proxy_pool"), field="代理地址", max_length=2048
+            )
+        if "fallback_hero_on_no_numbers" in payload:
+            fallback_flag = _boolean(
+                payload.get("fallback_hero_on_no_numbers"),
+                field="Getatext 缺货自动回退 HeroSMS",
+            )
+            updates["SMS_FALLBACK_HERO_ON_NO_NUMBERS"] = "1" if fallback_flag else "0"
+        if "retry_fraud_guard" in payload:
+            updates["SMS_RETRY_FRAUD_GUARD"] = _integer(
+                payload.get("retry_fraud_guard"),
+                field="风控拒发换号上限",
+                minimum=1,
+                maximum=10,
+            )
+        if "retry_sms_timeout" in payload:
+            updates["SMS_RETRY_SMS_TIMEOUT"] = _integer(
+                payload.get("retry_sms_timeout"),
+                field="短信超时换号上限",
+                minimum=1,
+                maximum=10,
+            )
+        if "job_timeout_seconds" in payload:
+            updates["CODEX_JOB_TIMEOUT_SECONDS"] = _integer(
+                payload.get("job_timeout_seconds"),
+                field="单账号硬超时秒数",
+                minimum=120,
+                maximum=3600,
+            )
+        if "pipeline_max_concurrency" in payload:
+            updates["CODEX_PIPELINE_MAX_CONCURRENCY"] = _integer(
+                payload.get("pipeline_max_concurrency"),
+                field="流水线并发上限",
+                minimum=1,
+                maximum=20,
             )
         credential = _single_line(payload.get("credential"), field="Hero SMS API Key")
         if payload.get("clear_credential") is True:

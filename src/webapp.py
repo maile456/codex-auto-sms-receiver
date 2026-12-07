@@ -2234,6 +2234,7 @@ def create_app(
         auto_cloak_raw = (vals.get("AUTO_CLOAK_FALLBACK_ON_409") or os.getenv("AUTO_CLOAK_FALLBACK_ON_409") or "0").strip().lower()
         auto_cloak_on_409 = auto_cloak_raw in {"1", "true", "yes", "on"}
         roxy_token = vals.get("ROXY_API_TOKEN") or os.getenv("ROXY_API_TOKEN") or ""
+        cloak_license = vals.get("CLOAK_LICENSE_KEY") or os.getenv("CLOAK_LICENSE_KEY") or ""
 
         def _mod_ready(name: str) -> bool:
             try:
@@ -2247,6 +2248,7 @@ def create_app(
                 "ok": True,
                 "driver": driver,
                 "cloak_headless": cloak_headless,
+                "cloak_license_configured": bool(cloak_license.strip()),
                 "auto_cloak_on_409": auto_cloak_on_409,
                 "roxy_api_base": vals.get("ROXY_API_BASE") or os.getenv("ROXY_API_BASE") or "http://127.0.0.1:50100",
                 "roxy_token_configured": bool(roxy_token.strip()),
@@ -2295,6 +2297,11 @@ def create_app(
             updates["ROXY_API_TOKEN"] = roxy_token
         elif bool(data.get("clear_roxy_token")):
             updates["ROXY_API_TOKEN"] = ""
+        cloak_license = str(data.get("cloak_license_key") or "").strip()
+        if cloak_license:
+            updates["CLOAK_LICENSE_KEY"] = cloak_license
+        elif bool(data.get("clear_cloak_license")):
+            updates["CLOAK_LICENSE_KEY"] = ""
 
         env_path = settings.project_root / ".env"
         try:
