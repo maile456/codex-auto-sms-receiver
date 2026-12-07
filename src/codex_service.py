@@ -222,6 +222,7 @@ class CodexJobManager:
 
     def _recover_interrupted(self) -> None:
         changed = False
+        restarted_emails: list[str] = []
         paused_to_restore: list[tuple[str, int, dict[str, dict[str, Any]]]] = []
         with self._lock:
             paused_pipeline_ids = {
@@ -256,6 +257,9 @@ class CodexJobManager:
                         next_retry_at=None,
                         finished_at=_now(),
                     )
+                    email = str(job.get("email") or "").strip()
+                    if email and email not in restarted_emails:
+                        restarted_emails.append(email)
                     changed = True
             for pipeline_id, pipeline in self._pipelines.items():
                 if str(pipeline.get("status") or "") == "paused":
@@ -289,14 +293,18 @@ class CodexJobManager:
                     changed = True
             if changed:
                 self._persist_locked()
-        if changed:
-            for job in self._jobs.values():
-                if job.get("failure_code") == "service_restarted":
-                    self.mailbox_store.update_codex(
-                        str(job.get("email") or ""),
-                        status="failed",
-                        message="服务重启中断了上一次任务",
-                    )
+        for email in restarted_emails:
+            existing = self.mailbox_store.get_secret(email=email)
+            if existing and (
+                str(existing.get("codex_status") or "").lower() == "success"
+                or bool(existing.get("credential_path"))
+            ):
+                continue
+            self.mailbox_store.update_codex(
+                email,
+                status="failed",
+                message="服务重启中断了上一次任务",
+            )
         for pipeline_id, concurrency, mailboxes in paused_to_restore:
             self._ensure_workers(concurrency)
             self._launch_pipeline_thread(pipeline_id, mailboxes)

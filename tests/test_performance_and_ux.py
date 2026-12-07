@@ -163,3 +163,74 @@ def test_api_status_and_server_paginated_accounts(tmp_path: Path) -> None:
     searched = client.get("/api/accounts?q=beta").get_json()
     assert searched["total"] == 1
     assert searched["items"][0]["email"] == "beta@example.com"
+
+
+def test_recover_interrupted_does_not_overwrite_succeeded_accounts(tmp_path: Path):
+    import json
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    settings = SimpleNamespace(
+        project_root=Path(__file__).resolve().parents[1],
+        data_dir=data_dir,
+        log_dir=log_dir,
+    )
+    store = MailboxStore(data_dir)
+    store.import_text(
+        "password_totp",
+        "\n".join(
+            [
+                "already_ok@example.com----p1----JBSWY3DPEHPK3PXP",
+                "active_one@example.com----p2----JBSWY3DPEHPK3PXP",
+            ]
+        ),
+    )
+    cred_file = tmp_path / "already_ok.json"
+    cred_file.write_text('{"access_token":"tok"}', encoding="utf-8")
+    store.update_codex(
+        "already_ok@example.com",
+        status="success",
+        message="已完成",
+        credential_path=str(cred_file),
+    )
+    store.update_codex("active_one@example.com", status="running", message="运行中")
+
+    state_path = data_dir / "pipeline-state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "pipelines": {
+                    "pipe1": {"id": "pipe1", "status": "running", "job_ids": ["j2"]},
+                },
+                "jobs": {
+                    "j1": {
+                        "id": "j1",
+                        "email": "already_ok@example.com",
+                        "status": "failed",
+                        "failure_code": "service_restarted",
+                    },
+                    "j2": {
+                        "id": "j2",
+                        "email": "active_one@example.com",
+                        "pipeline_id": "pipe1",
+                        "status": "running",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    CodexJobManager(settings=settings, mailbox_store=store)
+
+    ok_acc = store.get_secret(email="already_ok@example.com")
+    active_acc = store.get_secret(email="active_one@example.com")
+    assert ok_acc is not None
+    assert ok_acc["codex_status"] == "success"
+    assert ok_acc["codex_message"] == "已完成"
+    assert active_acc is not None
+    assert active_acc["codex_status"] == "failed"
+    assert "服务重启中断" in active_acc["codex_message"]
+

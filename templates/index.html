@@ -613,12 +613,12 @@ function renderAccounts(rows=accountRows,available=accountsAvailable){
   if(filtered.length>50){pager.hidden=false;pager.innerHTML=`<span>第 ${accountPage} / ${totalPages} 页 · 显示 ${pageStart+1}–${pageStart+visibleRows.length} / 共 ${filtered.length} 个账号</span><div class="account-pager-controls"><label>每页 <select id="accountPageSizeSelect"><option value="50" ${accountPageSize===50?'selected':''}>50</option><option value="100" ${accountPageSize===100?'selected':''}>100</option><option value="200" ${accountPageSize===200?'selected':''}>200</option><option value="0" ${accountPageSize===0?'selected':''}>全部</option></select></label><button type="button" id="accountPrevPage" ${accountPage<=1?'disabled':''}>上一页</button><button type="button" id="accountNextPage" ${accountPage>=totalPages?'disabled':''}>下一页</button></div>`}else{pager.hidden=true;pager.innerHTML=''}
   const sourceNames={outlook:'Outlook / Graph',generic_api:'iCloud / 取码 API',code_url:'验证码 URL',password_totp:'密码 + TOTP 2FA'};
   const buildRow=(account)=>{
-    const id=String(account.id),managedRow=managedAccountIds.has(id),pipelineSelected=selectedAccountIds.has(id),credential=accountHasCredential(account),rawStatus=String(account.codex_status||'').toLowerCase(),status=rawStatus||(credential?'success':'pending'),phone=String(account.phone_number||'').trim(),recent=account.recent_task||{},progressText=accountIsActive(account)?taskProgressText(recent,status):'',expiryTone=credentialIsExpired(account)?'bad':credentialIsExpiring(account)?'warn':'',retryLabel=accountIsFailed(account)?'加入重试':'加入本批';
+    const id=String(account.id),managedRow=managedAccountIds.has(id),pipelineSelected=selectedAccountIds.has(id),credential=accountHasCredential(account),rawStatus=String(account.codex_status||'').toLowerCase(),isActive=accountIsActive(account),status=(credential&&!isActive&&rawStatus==='failed')?'success':(rawStatus||(credential?'success':'pending')),phone=String(account.phone_number||'').trim(),recent=account.recent_task||{},progressText=isActive?taskProgressText(recent,status):'',expiryTone=credentialIsExpired(account)?'bad':credentialIsExpiring(account)?'warn':'',retryLabel=accountIsFailed(account)?'加入重试':'加入本批';
     const failCode=String(recent.failure_code||'').toLowerCase(),rawMsg=String(account.codex_message||'').trim(),cooldownSec=Number(accountCooldownMap[id]||0);
-    const isSucceeded=status==='success'||(credential&&!accountIsActive(account)&&!accountIsFailed(account));
+    const isSucceeded=status==='success'||(credential&&!isActive&&!accountIsFailed(account));
     let statusMsgHtml='';
     if(isSucceeded){
-      const staleErr=/失败|SmartSmsStop|no_numbers|rate_limited|409/i.test(rawMsg);
+      const staleErr=/失败|中断|SmartSmsStop|no_numbers|rate_limited|409/i.test(rawMsg);
       statusMsgHtml=staleErr?`<span class="stale-fail-chip" title="${esc(rawMsg)}">此前曾重试（悬停查看历史原因）</span>`:`<div class="account-status-message">${esc(rawMsg||'已完成 OAuth 授权，凭证已归档')}</div>`;
     }else{
       let nextStep='';
