@@ -140,6 +140,13 @@ def create_app(
     artifact_store = artifact_store or ArtifactStore(settings.data_dir, settings.log_dir)
     quota_store = quota_store or CodexQuotaStore(settings.data_dir)
     export_history = ExportHistoryStore(settings.data_dir)
+    from .proxy_chain import ProxyChainManager
+
+    proxy_chain_manager = ProxyChainManager(settings.data_dir / "proxy-chain.json")
+    try:
+        proxy_chain_manager.start_from_config()
+    except Exception:
+        pass
     if codex_manager is None:
         from .codex_service import CodexJobManager
 
@@ -2154,6 +2161,56 @@ def create_app(
         except OSError as exc:
             return jsonify({"ok": False, "error": f"写入 .env 失败：{exc}"}), 500
         return jsonify({"ok": True, "count": len(cleaned), "proxy_pool": new_val})
+
+    @app.get("/api/proxy-chain")
+    def get_proxy_chain():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "链式代理配置仅允许在已鉴权或本机 WebUI 查看"}), 403
+        return jsonify({"ok": True, "chain": proxy_chain_manager.status()})
+
+    @app.post("/api/proxy-chain")
+    def save_proxy_chain():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "链式代理配置仅允许在已鉴权或本机 WebUI 修改"}), 403
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "无效的请求格式"}), 400
+        enabled = bool(data.get("enabled", True))
+        first_hop = str(data.get("first_hop") or "").strip()
+        base_port = data.get("base_port", 31200)
+        upstreams = data.get("upstreams", "")
+        apply_to_pool = bool(data.get("apply_to_pool", True))
+        try:
+            chain_state = proxy_chain_manager.configure(
+                enabled=enabled,
+                first_hop=first_hop,
+                base_port=base_port,
+                upstreams=upstreams,
+            )
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+        new_pool_val = None
+        if enabled and apply_to_pool and chain_state.get("local_proxies"):
+            new_pool_val = json.dumps(chain_state["local_proxies"], ensure_ascii=False)
+            env_path = settings.project_root / ".env"
+            try:
+                lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.is_file() else []
+                updated = False
+                out: list[str] = []
+                for line in lines:
+                    if line.startswith("PROXY_POOL="):
+                        out.append(f"PROXY_POOL={new_pool_val}")
+                        updated = True
+                    else:
+                        out.append(line)
+                if not updated:
+                    out.append(f"PROXY_POOL={new_pool_val}")
+                env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+                os.environ["PROXY_POOL"] = new_pool_val
+            except OSError as exc:
+                return jsonify({"ok": False, "error": f"链式代理已启动，但写入 PROXY_POOL 失败：{exc}", "chain": chain_state}), 500
+        return jsonify({"ok": True, "chain": chain_state, "proxy_pool": new_pool_val})
 
     @app.get("/api/driver-config")
     def get_driver_config():

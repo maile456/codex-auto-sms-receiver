@@ -1,0 +1,436 @@
+"""Built-in two-hop HTTP proxy chain manager (Client -> First Hop -> Residential Upstream).
+
+Allows users on restricted networks (e.g. domestic servers or local Clash/Mihomo)
+to route residential/ISP upstream proxies through a first-hop HTTP proxy without
+external scripts or manual port forwarding.
+"""
+from __future__ import annotations
+
+import asyncio
+import atexit
+import base64
+import json
+import logging
+import re
+import threading
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+LOGGER = logging.getLogger("proxy_chain")
+
+DEFAULT_BASE_PORT = 31200
+MAX_CHAIN_UPSTREAMS = 50
+
+
+def normalize_proxy_entry(raw: str) -> str:
+    """Normalize common proxy formats into 'http://[user:pass@]host:port'."""
+
+    text = str(raw or "").strip().strip('"').strip("'")
+    if not text or text.startswith("#"):
+        return ""
+    if "://" in text:
+        parsed = urlparse(text)
+        if not parsed.hostname or not parsed.port:
+            raise ValueError(f"代理格式无效: {text[:80]}")
+        scheme = (parsed.scheme or "http").lower()
+        if scheme not in {"http", "https"}:
+            raise ValueError(f"链式转发仅支持 http/https 代理: {scheme}")
+        auth = ""
+        if parsed.username is not None:
+            pwd = parsed.password or ""
+            auth = f"{parsed.username}:{pwd}@"
+        return f"http://{auth}{parsed.hostname}:{parsed.port}"
+
+    # user:pass@host:port
+    if "@" in text:
+        creds, _, hostport = text.rpartition("@")
+        host, sep, port = hostport.rpartition(":")
+        if not sep or not host or not port.isdigit():
+            raise ValueError(f"代理格式无效: {text[:80]}")
+        return f"http://{creds}@{host}:{int(port)}"
+
+    parts = text.split(":")
+    # host:port
+    if len(parts) == 2 and parts[0] and parts[1].isdigit():
+        return f"http://{parts[0]}:{int(parts[1])}"
+    # host:port:user:pass
+    if len(parts) == 4 and parts[0] and parts[1].isdigit():
+        return f"http://{parts[2]}:{parts[3]}@{parts[0]}:{int(parts[1])}"
+    raise ValueError(f"无法识别的代理格式: {text[:80]}")
+
+
+def parse_proxy_lines(value: Any) -> list[str]:
+    """Parse newline/comma/JSON-array proxy inputs into deduplicated normalized URLs."""
+
+    raw_items: list[str] = []
+    if isinstance(value, (list, tuple)):
+        raw_items = [str(item or "") for item in value]
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, list):
+                    raw_items = [str(item or "") for item in loaded]
+            except json.JSONDecodeError:
+                pass
+        if not raw_items:
+            raw_items = re.split(r"[\r\n,;]+", text)
+
+    result: list[str] = []
+    for item in raw_items:
+        normalized = normalize_proxy_entry(item)
+        if normalized and normalized not in result:
+            result.append(normalized)
+        if len(result) > MAX_CHAIN_UPSTREAMS:
+            raise ValueError(f"链式代理最多支持 {MAX_CHAIN_UPSTREAMS} 条上游节点")
+    return result
+
+
+def mask_proxy_url(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        if not parsed.hostname:
+            return url
+        port = f":{parsed.port}" if parsed.port else ""
+        if parsed.username:
+            user = parsed.username
+            short_user = user if len(user) <= 12 else f"{user[:6]}…{user[-4:]}"
+            return f"{parsed.scheme}://{short_user}:***@{parsed.hostname}{port}"
+        return f"{parsed.scheme}://{parsed.hostname}{port}"
+    except Exception:
+        return url
+
+
+def _split_upstream(url: str) -> tuple[str, int, str]:
+    parsed = urlparse(url)
+    host = str(parsed.hostname or "")
+    port = int(parsed.port or 80)
+    auth_header = ""
+    if parsed.username is not None:
+        creds = f"{parsed.username}:{parsed.password or ''}"
+        token = base64.b64encode(creds.encode("utf-8")).decode("ascii")
+        auth_header = f"Proxy-Authorization: Basic {token}\r\n"
+    return host, port, auth_header
+
+
+def _split_hop(url: str) -> tuple[str, int, str] | None:
+    if not url:
+        return None
+    return _split_upstream(url)
+
+
+async def _read_head(reader: asyncio.StreamReader, limit: int = 65536) -> bytes:
+    data = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=30)
+    if len(data) > limit:
+        raise ValueError("HTTP header too large")
+    return data
+
+
+async def _open_through_hop(
+    hop: tuple[str, int, str],
+    target: str,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(hop[0], hop[1]),
+        timeout=20,
+    )
+    writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{hop[2]}\r\n".encode())
+    await writer.drain()
+    head = await _read_head(reader)
+    status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    if " 200" not in status:
+        writer.close()
+        raise ConnectionError(f"first-hop CONNECT failed: {status}")
+    return reader, writer
+
+
+async def _handshake_upstream(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    target: str,
+    auth_header: str,
+) -> None:
+    writer.write(
+        f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_header}\r\n".encode()
+    )
+    await writer.drain()
+    head = await _read_head(reader)
+    status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    if " 200" not in status:
+        raise ConnectionError(f"upstream CONNECT failed: {status}")
+
+
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def _handle_client(
+    client_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+    hop: tuple[str, int, str] | None,
+    upstream: tuple[str, int, str],
+) -> None:
+    try:
+        head = await _read_head(client_reader)
+    except Exception:
+        client_writer.close()
+        return
+
+    up_writer: asyncio.StreamWriter | None = None
+    try:
+        first_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        method, _, rest = first_line.partition(" ")
+        target = rest.split(" ")[0]
+
+        if hop is not None:
+            up_reader, up_writer = await _open_through_hop(hop, f"{upstream[0]}:{upstream[1]}")
+        else:
+            up_reader, up_writer = await asyncio.wait_for(
+                asyncio.open_connection(upstream[0], upstream[1]),
+                timeout=20,
+            )
+
+        if method.upper() == "CONNECT":
+            host, _, port = target.rpartition(":")
+            if not host:
+                host, port = target, "443"
+            await _handshake_upstream(up_reader, up_writer, f"{host}:{port}", upstream[2])
+            client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await client_writer.drain()
+        else:
+            auth = upstream[2].encode()
+            forwarded = (
+                head.replace(b"\r\n\r\n", b"\r\n" + auth + b"\r\n", 1) if auth else head
+            )
+            up_writer.write(forwarded)
+            await up_writer.drain()
+
+        await asyncio.gather(
+            _pipe(client_reader, up_writer),
+            _pipe(up_reader, client_writer),
+        )
+    except Exception as exc:
+        LOGGER.debug("chain forward error: %s", type(exc).__name__)
+        try:
+            client_writer.write(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            await client_writer.drain()
+        except Exception:
+            pass
+    finally:
+        for writer in (client_writer, up_writer):
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+
+class ProxyChainManager:
+    """Manage local two-hop proxy forwarders inside a background asyncio thread."""
+
+    def __init__(self, config_path: Path):
+        self.config_path = Path(config_path)
+        self._lock = threading.RLock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._servers: list[asyncio.AbstractServer] = []
+        self._active_proxies: list[str] = []
+        self._last_error: str = ""
+        atexit.register(self.stop)
+
+    def _default_config(self) -> dict[str, Any]:
+        return {
+            "enabled": False,
+            "first_hop": "",
+            "base_port": DEFAULT_BASE_PORT,
+            "upstreams": [],
+        }
+
+    def load_config(self) -> dict[str, Any]:
+        with self._lock:
+            cfg = self._default_config()
+            if self.config_path.is_file():
+                try:
+                    raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        cfg["enabled"] = bool(raw.get("enabled", False))
+                        cfg["first_hop"] = str(raw.get("first_hop") or "").strip()
+                        base_port = int(raw.get("base_port") or DEFAULT_BASE_PORT)
+                        if 1024 <= base_port <= 65000:
+                            cfg["base_port"] = base_port
+                        upstreams = raw.get("upstreams")
+                        if isinstance(upstreams, list):
+                            cfg["upstreams"] = [str(u).strip() for u in upstreams if str(u).strip()]
+                except Exception:
+                    pass
+            return cfg
+
+    def _save_config(self, cfg: dict[str, Any]) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            cfg = self.load_config()
+            return {
+                "enabled": cfg["enabled"],
+                "running": bool(self._servers),
+                "first_hop": cfg["first_hop"],
+                "base_port": cfg["base_port"],
+                "upstreams": list(cfg["upstreams"]),
+                "masked_upstreams": [mask_proxy_url(u) for u in cfg["upstreams"]],
+                "local_proxies": list(self._active_proxies),
+                "active_count": len(self._active_proxies),
+                "error": self._last_error,
+            }
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is not None and self._thread is not None and self._thread.is_alive():
+            return self._loop
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=runner, name="proxy-chain-loop", daemon=True)
+        thread.start()
+        ready.wait(timeout=5)
+        self._loop = loop
+        self._thread = thread
+        return loop
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            loop = self._loop
+            servers = list(self._servers)
+            self._servers = []
+            self._active_proxies = []
+            self._last_error = ""
+            if loop is not None and servers and loop.is_running():
+                async def _close_all() -> None:
+                    for srv in servers:
+                        srv.close()
+                        try:
+                            await srv.wait_closed()
+                        except Exception:
+                            pass
+
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(_close_all(), loop)
+                    fut.result(timeout=5)
+                except Exception:
+                    pass
+            return self.status()
+
+    def start_from_config(self) -> dict[str, Any]:
+        cfg = self.load_config()
+        if not cfg["enabled"] or not cfg["upstreams"]:
+            return self.stop()
+        return self._start(cfg)
+
+    def _start(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self.stop()
+            upstreams = cfg["upstreams"]
+            if not upstreams:
+                return self.status()
+            first_hops = parse_proxy_lines(cfg["first_hop"]) if cfg["first_hop"] else []
+            hop_specs = [_split_hop(h) for h in first_hops] or [None]
+            base_port = int(cfg["base_port"])
+            loop = self._ensure_loop()
+
+            async def _bind_all() -> tuple[list[asyncio.AbstractServer], list[str]]:
+                bound_servers: list[asyncio.AbstractServer] = []
+                bound_urls: list[str] = []
+                try:
+                    for idx, upstream_url in enumerate(upstreams):
+                        port = base_port + idx
+                        hop = hop_specs[idx % len(hop_specs)]
+                        upstream = _split_upstream(upstream_url)
+
+                        def make_handler(h=hop, u=upstream):
+                            return lambda r, w: _handle_client(r, w, h, u)
+
+                        srv = await asyncio.start_server(make_handler(), "127.0.0.1", port)
+                        bound_servers.append(srv)
+                        bound_urls.append(f"http://127.0.0.1:{port}")
+                    return bound_servers, bound_urls
+                except Exception:
+                    for srv in bound_servers:
+                        srv.close()
+                    raise
+
+            try:
+                fut = asyncio.run_coroutine_threadsafe(_bind_all(), loop)
+                servers, local_urls = fut.result(timeout=10)
+                self._servers = servers
+                self._active_proxies = local_urls
+                self._last_error = ""
+                LOGGER.info(
+                    "Proxy chain started: %s ports (%s..%s)",
+                    len(local_urls),
+                    base_port,
+                    base_port + len(local_urls) - 1,
+                )
+            except Exception as exc:
+                self._last_error = f"启动链式代理失败: {exc}"
+                LOGGER.warning(self._last_error)
+                raise ValueError(self._last_error) from exc
+            return self.status()
+
+    def configure(
+        self,
+        *,
+        enabled: bool,
+        first_hop: str = "",
+        base_port: int = DEFAULT_BASE_PORT,
+        upstreams: Any = (),
+    ) -> dict[str, Any]:
+        try:
+            port_num = int(base_port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("起始端口必须是整数") from exc
+        if port_num < 1024 or port_num > 65000:
+            raise ValueError("起始端口必须在 1024 - 65000 之间")
+
+        parsed_hops = parse_proxy_lines(first_hop) if str(first_hop or "").strip() else []
+        parsed_upstreams = parse_proxy_lines(upstreams)
+        if enabled and not parsed_upstreams:
+            raise ValueError("启用链式代理时至少需要填写 1 条第二跳上游代理")
+
+        cfg = {
+            "enabled": bool(enabled),
+            "first_hop": ",".join(parsed_hops),
+            "base_port": port_num,
+            "upstreams": parsed_upstreams,
+        }
+        with self._lock:
+            self._save_config(cfg)
+            if cfg["enabled"]:
+                return self._start(cfg)
+            return self.stop()
