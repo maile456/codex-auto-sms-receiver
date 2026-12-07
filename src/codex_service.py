@@ -711,6 +711,8 @@ class CodexJobManager:
         ):
             # 会话状态机作废，只能人工把该账号的手机验证做完再重跑。
             return "session_invalid", False, 0
+        if "无 workspaces 字段" in text or "cookie 里无 workspaces" in text:
+            return "missing_workspaces", False, 0
         if "phone_number_in_use" in text or "phone number already in use" in text:
             return "phone_number_in_use", False, 0
         if "邮箱" in text and any(value in text for value in ("凭证", "refresh", "未就绪")):
@@ -898,7 +900,7 @@ class CodexJobManager:
         ):
             self._proxy_router.record_failure(assigned_proxy, f"{failure_code} {message[:120]}")
         auto_cloak_on_409 = (
-            failure_code == "session_invalid"
+            failure_code in {"session_invalid", "missing_workspaces"}
             and not str(job.get("force_driver") or "").strip()
             and not bool(job.get("reauth"))
             and _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol").strip().lower()

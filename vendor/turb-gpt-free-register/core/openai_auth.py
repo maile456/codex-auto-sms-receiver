@@ -172,8 +172,18 @@ def network_preflight(session: BrowserSession) -> None:
             try:
                 logger.info(f"[预检] {label} ({attempt}/{_FOLLOW_AUTH_MAX_ATTEMPTS})")
                 resp = fn()
-                if getattr(resp, "status_code", 0) >= 400:
-                    raise RuntimeError(f"{label} status={resp.status_code}, body={(getattr(resp, 'text', '') or '')[:180]}")
+                status_code = getattr(resp, "status_code", 0)
+                if label == "chatgpt-login" and status_code == 403:
+                    # Codex OAuth 只依赖 auth.openai.com 与 sentinel.openai.com；
+                    # chatgpt.com/login 在住宅 IP 上易遇 Cloudflare 403，跳过并重置会话熔断。
+                    logger.warning("[预检] chatgpt-login 返回 403，跳过非必要预热并继续检测 auth-login")
+                    if hasattr(session, "blocked_until"):
+                        session.blocked_until = 0.0
+                    if hasattr(session, "blocked_reason"):
+                        session.blocked_reason = ""
+                    break
+                if status_code >= 400:
+                    raise RuntimeError(f"{label} status={status_code}, body={(getattr(resp, 'text', '') or '')[:180]}")
                 break
             except Exception as exc:
                 last_exc = exc
