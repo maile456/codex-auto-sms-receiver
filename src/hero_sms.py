@@ -84,6 +84,31 @@ def _phone_digits(value: Any) -> str:
     return "".join(character for character in str(value or "") if character.isdigit())
 
 
+def _env_country_max_prices() -> dict[str, Decimal]:
+    """Parse HERO_SMS_COUNTRY_MAX_PRICES (e.g. '56:0.10,52:0.13') into {country_id: Decimal}."""
+
+    raw = str(os.getenv("HERO_SMS_COUNTRY_MAX_PRICES", "") or "").strip()
+    if not raw:
+        return {}
+    result: dict[str, Decimal] = {}
+    for entry in re.split(r"[,\s;，；]+", raw):
+        token = entry.strip()
+        if not token or ":" not in token:
+            continue
+        cid_raw, price_raw = token.split(":", 1)
+        cid = cid_raw.strip()
+        price_str = price_raw.strip()
+        if not cid.isdigit() or not price_str:
+            continue
+        try:
+            price = Decimal(price_str)
+        except InvalidOperation:
+            continue
+        if price.is_finite() and price > 0:
+            result[str(int(cid))] = price
+    return result
+
+
 class HeroSmsAdapter:
     """Make authenticated Hero-SMS requests and return legacy-compatible text."""
 
@@ -455,7 +480,8 @@ class _RuntimeSmsCoordinator:
             return [], False
         tiers = merge_price_tiers(payloads)
         minimum = _env_price("HERO_SMS_MIN_PRICE")
-        maximum = _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
+        country_max_prices = _env_country_max_prices()
+        maximum = country_max_prices.get(str(country).strip()) or _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
         filtered = filter_price_tiers(
             tiers,
             min_price=_price_text(minimum),
@@ -489,6 +515,7 @@ class _RuntimeSmsCoordinator:
         countries = self._hero_countries(country)
         minimum = _env_price("HERO_SMS_MIN_PRICE")
         maximum = _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
+        country_max_prices = _env_country_max_prices()
         preferred = _env_price("HERO_SMS_PREFERRED_PRICE")
         if preferred is not None and (
             (minimum is not None and preferred < minimum)
@@ -546,18 +573,19 @@ class _RuntimeSmsCoordinator:
                         "service": service or HERO_SMS_SERVICE_CODE,
                         "country": attempt["country"],
                     }
+                    country_max = country_max_prices.get(attempt["country"]) or maximum
                     if price is not None:
                         params["maxPrice"] = _price_text(price)
                         params["fixedPrice"] = "true"
-                    elif maximum is not None:
-                        params["maxPrice"] = _price_text(maximum)
+                    elif country_max is not None:
+                        params["maxPrice"] = _price_text(country_max)
                     logger = getattr(self.module, "logger", None)
                     if logger is not None:
                         logger.info(
                             "[SMS:Hero] trying country=%s price=%s action=%s priority=%s",
                             attempt["country"],
                             _price_text(price) if price is not None else (
-                                f"<= {_price_text(maximum)}" if maximum is not None else "auto"
+                                f"<= {_price_text(country_max)}" if country_max is not None else "auto"
                             ),
                             action,
                             priority,

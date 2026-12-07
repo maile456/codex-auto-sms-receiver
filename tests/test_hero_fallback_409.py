@@ -220,7 +220,7 @@ def test_getatext_no_numbers_auto_fallbacks_to_hero_seamlessly(monkeypatch) -> N
     hero_calls: list[str] = []
 
     class FakeHeroFallback:
-        def __init__(self, base_provider, *, api_key, country, max_price, logger, countries=None):
+        def __init__(self, base_provider, *, api_key, country, max_price, logger, countries=None, country_max_prices=None):
             hero_calls.append(f"init:{','.join(countries or [country])}:{max_price}")
 
         def acquire_number(self, http):

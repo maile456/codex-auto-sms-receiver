@@ -173,6 +173,7 @@ class _HeroFallbackProvider:
         max_price: str,
         logger: Any,
         countries: list[str] | None = None,
+        country_max_prices: dict[str, str] | None = None,
     ):
         from src.hero_sms import HeroSmsAdapter
 
@@ -190,6 +191,11 @@ class _HeroFallbackProvider:
         self._countries = parsed_countries
         self._country = parsed_countries[0]
         self._max_price = str(max_price or "0.13").strip() or "0.13"
+        self._country_max_prices = {
+            str(k).strip(): str(v).strip()
+            for k, v in (country_max_prices or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         self._logger = logger
         self._adapter = HeroSmsAdapter(
             api_key,
@@ -201,6 +207,7 @@ class _HeroFallbackProvider:
     def acquire_number(self, http: Any) -> tuple[str, str]:
         last_no_numbers: Exception | None = None
         for idx, country_id in enumerate(self._countries):
+            country_max = self._country_max_prices.get(country_id, self._max_price)
             try:
                 resp = self._adapter.request(
                     http,
@@ -208,7 +215,7 @@ class _HeroFallbackProvider:
                         "action": "getNumber",
                         "service": "dr",
                         "country": country_id,
-                        "maxPrice": self._max_price,
+                        "maxPrice": country_max,
                     },
                 )
             except self._base.SmsNoNumbersError as exc:
@@ -216,7 +223,7 @@ class _HeroFallbackProvider:
                 self._logger.info(
                     "[SMS:HeroFallback] country=%s max_price=%s 无可用号码 (%s/%s)",
                     country_id,
-                    self._max_price,
+                    country_max,
                     idx + 1,
                     len(self._countries),
                 )
@@ -232,7 +239,7 @@ class _HeroFallbackProvider:
             self._logger.info(
                 "[SMS:HeroFallback] acquired country=%s max_price=%s activation_id=%s",
                 country_id,
-                self._max_price,
+                country_max,
                 activation_id,
             )
             return activation_id, phone
@@ -302,6 +309,23 @@ def _hero_no_numbers_fallback_enabled() -> bool:
     return flag not in {"0", "false", "no", "off"} and bool(
         str(os.getenv("HERO_SMS_API_KEY", "") or "").strip()
     )
+
+
+def _hero_fallback_country_max_prices() -> dict[str, str]:
+    raw = str(os.getenv("HERO_SMS_COUNTRY_MAX_PRICES", "") or "").strip()
+    if not raw:
+        return {}
+    result: dict[str, str] = {}
+    for entry in re.split(r"[,\s;，；]+", raw):
+        token = entry.strip()
+        if not token or ":" not in token:
+            continue
+        cid, price = token.split(":", 1)
+        cid = cid.strip()
+        price = price.strip()
+        if cid.isdigit() and price:
+            result[str(int(cid))] = price
+    return result
 
 
 def _hero_fallback_countries_and_price() -> tuple[list[str], str]:
@@ -605,6 +629,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                         country=countries[0],
                         countries=countries,
                         max_price=max_price,
+                        country_max_prices=_hero_fallback_country_max_prices(),
                         logger=module.logger,
                     )
                     active_provider_name = "hero"
@@ -663,6 +688,7 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                         country=countries[0],
                         countries=countries,
                         max_price=max_price,
+                        country_max_prices=_hero_fallback_country_max_prices(),
                         logger=module.logger,
                     )
                     active_provider_name = "hero"
