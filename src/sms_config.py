@@ -134,6 +134,56 @@ def _validate_price_range(min_price: str, max_price: str, preferred_price: str) 
         raise ValueError("指定价格档位不能高于价格上限")
 
 
+def normalize_country_max_prices(
+    value: object,
+    *,
+    allowed_countries: Iterable[str] | None = None,
+) -> dict[str, str]:
+    allowed = (
+        {str(int(c)) for c in allowed_countries if str(c).strip().isdigit()}
+        if allowed_countries is not None
+        else None
+    )
+    pairs: list[tuple[object, object]] = []
+    if isinstance(value, Mapping):
+        pairs = list(value.items())
+    elif isinstance(value, str):
+        for entry in re.split(r"[,\s;，；]+", value.strip()):
+            token = entry.strip()
+            if not token or ":" not in token:
+                continue
+            cid, price = token.split(":", 1)
+            pairs.append((cid, price))
+    result: dict[str, str] = {}
+    for cid_raw, price_raw in pairs:
+        cid_text = _single_line(cid_raw, field="国家 ID", max_length=12)
+        if not cid_text.isdigit():
+            continue
+        cid = str(int(cid_text))
+        if allowed is not None and cid not in allowed:
+            continue
+        price = normalize_price(price_raw, field=f"国家 {cid} 价格上限")
+        if price:
+            result[cid] = price
+    return result
+
+
+def serialize_country_max_prices(
+    mapping: Mapping[str, str],
+    *,
+    order: Iterable[str] = (),
+) -> str:
+    ordered_keys: list[str] = []
+    for cid in order:
+        key = str(cid).strip()
+        if key in mapping and key not in ordered_keys:
+            ordered_keys.append(key)
+    for key in mapping:
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+    return ",".join(f"{key}:{mapping[key]}" for key in ordered_keys if mapping.get(key))
+
+
 class SmsConfigStore:
     """Persist the Hero SMS configuration without exposing its API key."""
 
@@ -153,6 +203,7 @@ class SmsConfigStore:
         "HERO_SMS_COUNTRIES",
         "HERO_SMS_MIN_PRICE",
         "HERO_SMS_MAX_PRICE",
+        "HERO_SMS_COUNTRY_MAX_PRICES",
         "HERO_SMS_PREFERRED_PRICE",
         "HERO_SMS_ACQUIRE_PRIORITY",
         "HERO_SMS_REUSE_ENABLED",
@@ -209,10 +260,15 @@ class SmsConfigStore:
         if active_provider not in {"hero", "getatext"}:
             active_provider = "hero"
         getatext_max_price = stored_price("GETATEXT_MAX_PRICE", label="Getatext 价格上限") or "0.20"
+        try:
+            country_max_prices = normalize_country_max_prices(values["HERO_SMS_COUNTRY_MAX_PRICES"])
+        except ValueError:
+            country_max_prices = {}
         return {
             "provider": active_provider,
             "country": countries[0] if countries else "",
             "countries": countries,
+            "country_max_prices": country_max_prices,
             "service": "dr",
             "min_price": min_price,
             "max_price": max_price,
@@ -330,6 +386,20 @@ class SmsConfigStore:
             or "0.20"
         )
 
+        if "country_max_prices" in payload:
+            country_max_prices = normalize_country_max_prices(
+                payload.get("country_max_prices"),
+                allowed_countries=countries or None,
+            )
+        else:
+            try:
+                country_max_prices = normalize_country_max_prices(
+                    current["HERO_SMS_COUNTRY_MAX_PRICES"],
+                    allowed_countries=countries or None,
+                )
+            except ValueError:
+                country_max_prices = {}
+
         updates = {
             "SMS_PROVIDER": requested_provider,
             "SMS_COUNTRY": countries[0] if countries else (current_country or "33"),
@@ -377,6 +447,7 @@ class SmsConfigStore:
             "HERO_SMS_COUNTRIES": ",".join(countries) if countries else (current["HERO_SMS_COUNTRIES"] or "33"),
             "HERO_SMS_MIN_PRICE": min_price,
             "HERO_SMS_MAX_PRICE": max_price,
+            "HERO_SMS_COUNTRY_MAX_PRICES": serialize_country_max_prices(country_max_prices, order=countries),
             "HERO_SMS_PREFERRED_PRICE": preferred_price,
             "HERO_SMS_ACQUIRE_PRIORITY": acquire_priority,
             "HERO_SMS_REUSE_ENABLED": "true" if reuse_enabled else "false",
