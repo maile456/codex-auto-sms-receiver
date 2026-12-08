@@ -25,7 +25,14 @@ def _parse_proxy_pool(raw: str) -> tuple[str, ...]:
     text = str(raw or "").strip()
     if not text:
         return ()
-    if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+    if text.startswith('"') and text.endswith('"'):
+        try:
+            decoded = json.loads(text)
+            if isinstance(decoded, str):
+                text = decoded.strip()
+        except Exception:
+            text = text[1:-1].replace('\\"', '"').strip()
+    elif text.startswith("'") and text.endswith("'"):
         text = text[1:-1].strip()
     if not text:
         return ()
@@ -40,10 +47,22 @@ def _parse_proxy_pool(raw: str) -> tuple[str, ...]:
     if not items:
         for line in text.splitlines():
             for part in line.split(","):
-                cleaned = part.strip().strip('"').strip("'")
+                cleaned = (
+                    part.strip()
+                    .strip("[]")
+                    .strip('"')
+                    .strip("'")
+                    .strip("\\")
+                    .strip('"')
+                    .strip("'")
+                )
                 if cleaned:
                     items.append(cleaned)
-    return tuple(item for item in items if "://" in item)
+    return tuple(
+        item
+        for item in items
+        if item.startswith(("http://", "https://", "socks5://", "socks5h://"))
+    )
 
 
 def _load_proxy_pool() -> tuple[str, ...]:

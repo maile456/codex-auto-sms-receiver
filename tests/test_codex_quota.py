@@ -364,3 +364,18 @@ def test_quota_errors_preserve_confirmed_subscription(tmp_path: Path):
     assert saved["subscription_plan_type"] == "plus"
     assert saved["subscription_status"] == "ok"
     assert saved["status"] == "error"
+
+
+def test_parse_proxy_pool_handles_dotenv_escaped_json():
+    from src.codex_quota import _parse_proxy_pool
+
+    raw = r'"[\"http://127.0.0.1:31100\", \"http://127.0.0.1:31101\"]"'
+    assert _parse_proxy_pool(raw) == (
+        "http://127.0.0.1:31100",
+        "http://127.0.0.1:31101",
+    )
+    assert _parse_proxy_pool('["http://127.0.0.1:31100"]') == ("http://127.0.0.1:31100",)
+    assert _parse_proxy_pool("http://127.0.0.1:31100,http://127.0.0.1:31101") == (
+        "http://127.0.0.1:31100",
+        "http://127.0.0.1:31101",
+    )
