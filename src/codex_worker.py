@@ -159,6 +159,7 @@ def worker_main(settings, task_queue, result_queue) -> None:
                 force_sms_provider or "-",
                 proxy_tag,
             )
+            env_snapshot = os.environ.copy()
             if force_sms_provider:
                 os.environ["CODEX_FORCE_SMS_PROVIDER"] = force_sms_provider
             else:
@@ -174,9 +175,12 @@ def worker_main(settings, task_queue, result_queue) -> None:
             try:
                 codex_result = run_codex_only(settings, mailbox, reauth=reauth)
             finally:
-                os.environ.pop("CODEX_FORCE_SMS_PROVIDER", None)
-                os.environ.pop("CODEX_FORCE_DRIVER", None)
-                os.environ.pop("CODEX_ASSIGNED_PROXY", None)
+                for key in list(os.environ.keys()):
+                    if key not in env_snapshot:
+                        os.environ.pop(key, None)
+                for key, val in env_snapshot.items():
+                    if os.environ.get(key) != val:
+                        os.environ[key] = val
             result_queue.put(
                 {
                     "dispatch_id": dispatch_id,
@@ -185,8 +189,6 @@ def worker_main(settings, task_queue, result_queue) -> None:
                     "result": _safe_result(codex_result),
                 }
             )
-            if force_driver == "cloak":
-                return
         except Exception as exc:
             logging.getLogger(__name__).exception("Pipeline worker job failed")
             result_queue.put(
@@ -202,6 +204,8 @@ def worker_main(settings, task_queue, result_queue) -> None:
             root_logger.removeHandler(stage_handler)
             root_logger.removeHandler(handler)
             handler.close()
+            if str(task.get("force_driver") or "").strip().lower() in {"cloak", "cloakbrowser"}:
+                return
 
 
 __all__ = ["WorkerSettings", "worker_main"]

@@ -911,6 +911,12 @@ class CodexJobManager:
             )
         ):
             self._proxy_router.record_failure(assigned_proxy, f"{failure_code} {message[:120]}")
+        has_hero_key = bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
+        has_cloak_license = bool(
+            _project_env(self.settings.project_root, "CLOAK_LICENSE_KEY", "").strip()
+            or _project_env(self.settings.project_root, "CLOAKBROWSER_LICENSE_KEY", "").strip()
+        )
+        cloak_available = has_cloak_license or importlib.util.find_spec("cloakbrowser") is not None
         auto_cloak_on_409 = (
             failure_code in {"session_invalid", "missing_workspaces"}
             and not str(job.get("force_driver") or "").strip()
@@ -919,11 +925,7 @@ class CodexJobManager:
             in {"protocol", "api", "http"}
             and _project_env(self.settings.project_root, "AUTO_CLOAK_FALLBACK_ON_409", "").strip().lower()
             in {"1", "true", "yes", "on"}
-            and bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
-            and bool(
-                _project_env(self.settings.project_root, "CLOAK_LICENSE_KEY", "").strip()
-                or _project_env(self.settings.project_root, "CLOAKBROWSER_LICENSE_KEY", "").strip()
-            )
+            and cloak_available
         )
         hero_409_fallback = (
             not auto_cloak_on_409
@@ -932,20 +934,25 @@ class CodexJobManager:
             and not bool(job.get("reauth"))
             and _project_env(self.settings.project_root, "SMS_FALLBACK_HERO_ON_409", "").strip().lower()
             in {"1", "true", "yes", "on"}
-            and bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
+            and has_hero_key
         )
+        fast_retry_delay: int | None = None
         if auto_cloak_on_409:
             job["force_driver"] = "cloak"
-            job["force_sms_provider"] = "hero"
+            if has_hero_key:
+                job["force_sms_provider"] = "hero"
             retryable = True
             minimum_delay = 5
+            fast_retry_delay = 5
             if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
                 job["max_attempts"] = int(job.get("attempt") or 1) + 1
-            message = f"协议遇 409，自动退化 CloakBrowser + HeroSMS 墨西哥重试：{message}"
+            sms_label = " + HeroSMS" if has_hero_key else ""
+            message = f"协议遇 409，自动退化 CloakBrowser{sms_label} 重试：{message}"
         elif hero_409_fallback:
             job["force_sms_provider"] = "hero"
             retryable = True
             minimum_delay = 5
+            fast_retry_delay = 5
             if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
                 job["max_attempts"] = int(job.get("attempt") or 1) + 1
             message = f"Getatext 409，已切换 HeroSMS 重新登录重试：{message}"
@@ -954,18 +961,22 @@ class CodexJobManager:
             if failure_code == "fraud_guard":
                 retryable = True
                 minimum_delay = 10
+                fast_retry_delay = 10
             elif failure_code == "rate_limited":
                 retryable = True
                 minimum_delay = 15
+                fast_retry_delay = 15
             elif failure_code == "task_failed":
                 if "status=403" in lower_msg or "just a moment" in lower_msg:
                     failure_code = "proxy_cf_403"
                     retryable = True
                     minimum_delay = 5
+                    fast_retry_delay = 5
                 elif "phone_unknown_send" in lower_msg or "短信发送失败" in lower_msg:
                     failure_code = "phone_unknown_send"
                     retryable = True
                     minimum_delay = 8
+                    fast_retry_delay = 8
         can_retry = (
             retryable
             and int(job.get("attempt") or 0) < int(job.get("max_attempts") or 1)
@@ -973,9 +984,12 @@ class CodexJobManager:
             and not bool(job.get("stop_requested"))
         )
         if can_retry:
-            base = int(pipeline.get("retry_backoff_seconds") or 30)
-            exponent = max(0, int(job.get("attempt") or 1) - 1)
-            delay = max(minimum_delay, min(600, base * (3**exponent)))
+            if fast_retry_delay is not None:
+                delay = max(1, fast_retry_delay)
+            else:
+                base = int(pipeline.get("retry_backoff_seconds") or 30)
+                exponent = max(0, int(job.get("attempt") or 1) - 1)
+                delay = max(minimum_delay, min(600, base * (3**exponent)))
             job.update(
                 status="retry_wait",
                 stage="等待重试",
@@ -1108,6 +1122,11 @@ class CodexJobManager:
                 ready.sort(key=lambda item: (str(item.get("next_retry_at") or ""), str(item.get("created_at") or "")))
                 slots = max(0, int(pipeline.get("concurrency") or 1) - len(inflight))
                 default_driver = _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol").strip().lower()
+                has_cloak_license = bool(
+                    _project_env(self.settings.project_root, "CLOAK_LICENSE_KEY", "").strip()
+                    or _project_env(self.settings.project_root, "CLOAKBROWSER_LICENSE_KEY", "").strip()
+                )
+                cloak_limit = max(1, int(pipeline.get("concurrency") or 1)) if has_cloak_license else 1
                 cloak_inflight = sum(
                     1
                     for active in inflight.values()
@@ -1121,7 +1140,7 @@ class CodexJobManager:
                         break
                     eff_driver = str(job.get("force_driver") or "").strip().lower() or default_driver
                     is_cloak_job = eff_driver in {"cloak", "cloakbrowser"}
-                    if is_cloak_job and cloak_inflight >= 1:
+                    if is_cloak_job and cloak_inflight >= cloak_limit:
                         continue
                     dispatch_id = self._dispatch_locked(
                         job,

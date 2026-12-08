@@ -316,3 +316,87 @@ def test_proxy_chain_hop_cooldown_and_http_200(tmp_path: Path):
         )
 
 
+def test_free_cloak_409_fallback_without_license_and_fast_5s_delay(
+    tmp_path: Path, monkeypatch
+):
+    import importlib.util
+
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "CODEX_OAUTH_DRIVER=protocol",
+                "SMS_PROVIDER=getatext",
+                "GETATEXT_API_KEY=gt-key",
+                "AUTO_CLOAK_FALLBACK_ON_409=1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: object() if name == "cloakbrowser" else orig_find_spec(name, *a, **kw),
+    )
+    data_dir = tmp_path / "data"
+    log_dir = tmp_path / "logs"
+    settings = SimpleNamespace(project_root=tmp_path, data_dir=data_dir, log_dir=log_dir)
+    store = MailboxStore(data_dir)
+    store.import_text("password_totp", "freecloak@example.com----pass123----JBSWY3DPEHPK3PXP")
+    mgr = CodexJobManager(settings, store)
+
+    job = {
+        "id": "job-free-cloak",
+        "email": "freecloak@example.com",
+        "attempt": 1,
+        "max_attempts": 1,
+        "reauth": False,
+        "stop_requested": False,
+    }
+    pipeline = {"id": "pipe-fc", "retry_backoff_seconds": 30, "stop_requested": False}
+    mgr._handle_result_locked(
+        job,
+        {
+            "error_type": "SmartSmsStop",
+            "error": "[smart_sms:session_invalid] 登录会话已失效",
+        },
+        pipeline,
+    )
+    assert job["status"] == "retry_wait"
+    assert job["force_driver"] == "cloak"
+    assert not job.get("force_sms_provider")
+    assert "5 秒后重试" in job["message"]
+
+
+def test_stale_mailboxes_json_cannot_rollback_sqlite_credential(tmp_path: Path):
+    import json
+
+    data_dir = tmp_path / "data"
+    store = MailboxStore(data_dir)
+    store.import_text("password_totp", "safe@example.com----pass123----JBSWY3DPEHPK3PXP")
+    stale_snapshot = (data_dir / "mailboxes.json").read_text(encoding="utf-8")
+
+    cred = tmp_path / "safe.json"
+    cred.write_text('{"access_token":"tok"}', encoding="utf-8")
+    store.update_codex(
+        "safe@example.com",
+        status="success",
+        message="已完成",
+        credential_path=str(cred),
+        phone_verified=True,
+    )
+
+    # Simulate an external tool touching/rewriting the stale mailboxes.json
+    parsed = json.loads(stale_snapshot)
+    for row in parsed.values():
+        row["codex_message"] = "stale_edit"
+    (data_dir / "mailboxes.json").write_text(json.dumps(parsed), encoding="utf-8")
+
+    acc = store.get_secret(email="safe@example.com")
+    assert acc is not None
+    assert acc["codex_status"] == "success"
+    assert acc["credential_path"] == str(cred)
+
+
+

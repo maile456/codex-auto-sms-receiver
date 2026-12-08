@@ -478,6 +478,8 @@ def create_app(
         "counts": None,
     }
 
+    _cred_dir_cache: dict[str, Any] = {"sig": None, "count": 0}
+
     def _path_sig(path: Path) -> tuple[int, int]:
         try:
             st = path.stat()
@@ -516,12 +518,18 @@ def create_app(
             else None
         )
         cred_dir = settings.data_dir / "codex_accounts"
-        cred_count = 0
-        try:
-            if cred_dir.is_dir():
-                cred_count = sum(1 for _ in cred_dir.iterdir())
-        except OSError:
-            pass
+        cred_dir_sig = _path_sig(cred_dir)
+        if _cred_dir_cache["sig"] == cred_dir_sig:
+            cred_count = int(_cred_dir_cache["count"])
+        else:
+            cred_count = 0
+            try:
+                if cred_dir.is_dir():
+                    cred_count = sum(1 for _ in cred_dir.iterdir())
+            except OSError:
+                pass
+            _cred_dir_cache["sig"] = cred_dir_sig
+            _cred_dir_cache["count"] = cred_count
         cache_key = (
             getattr(mailbox_store, "_version", 0),
             _path_sig(settings.data_dir / "state.db"),

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,25 +13,31 @@ from typing import Any, Callable
 import requests
 from flask import Blueprint, jsonify, request
 
+_ENV_WRITE_LOCK = threading.RLock()
+
 
 def _write_env_proxy_pool(env_path: Path, new_val: str) -> None:
-    lines = (
-        env_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if env_path.is_file()
-        else []
-    )
-    updated = False
-    out: list[str] = []
-    for line in lines:
-        if line.startswith("PROXY_POOL="):
+    with _ENV_WRITE_LOCK:
+        lines = (
+            env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if env_path.is_file()
+            else []
+        )
+        updated = False
+        out: list[str] = []
+        for line in lines:
+            if line.startswith("PROXY_POOL="):
+                out.append(f"PROXY_POOL={new_val}")
+                updated = True
+            else:
+                out.append(line)
+        if not updated:
             out.append(f"PROXY_POOL={new_val}")
-            updated = True
-        else:
-            out.append(line)
-    if not updated:
-        out.append(f"PROXY_POOL={new_val}")
-    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
-    os.environ["PROXY_POOL"] = new_val
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = env_path.parent / f".{env_path.name}.{secrets.token_hex(6)}.tmp"
+        tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+        os.replace(tmp, env_path)
+        os.environ["PROXY_POOL"] = new_val
 
 
 def create_proxy_blueprint(

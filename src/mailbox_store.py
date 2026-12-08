@@ -97,10 +97,40 @@ class MailboxStore:
         except (OSError, ValueError):
             return
         if isinstance(raw, dict):
-            self._db.replace_all_accounts(raw)
-            self._version += 1
-            self._cache_records = deepcopy(raw)
-            self._cache_version = self._version
+            existing = self._db.load_all_accounts()
+            if not existing:
+                self._db.replace_all_accounts(raw)
+                self._version += 1
+                self._cache_records = deepcopy(raw)
+                self._cache_version = self._version
+            else:
+                merged = deepcopy(existing)
+                changed = False
+                for account_id, rec in raw.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    cur = merged.get(account_id)
+                    if cur is None:
+                        merged[account_id] = deepcopy(rec)
+                        changed = True
+                        continue
+                    # Never roll back a newer DB record or wipe an existing credential_path
+                    cur_ts = str(cur.get("updated_at") or "")
+                    new_ts = str(rec.get("updated_at") or "")
+                    if cur.get("credential_path") and not rec.get("credential_path"):
+                        continue
+                    if cur_ts > new_ts and not (
+                        rec.get("phone_verified") and not cur.get("phone_verified")
+                    ):
+                        continue
+                    if rec != cur:
+                        merged[account_id] = deepcopy(rec)
+                        changed = True
+                if changed:
+                    self._db.replace_all_accounts(merged)
+                    self._version += 1
+                    self._cache_records = merged
+                    self._cache_version = self._version
 
     def _mirror_json_locked(self, records: Mapping[str, Mapping]) -> None:
         try:
