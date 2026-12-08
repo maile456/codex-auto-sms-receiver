@@ -151,8 +151,12 @@ def _is_http_200(status_line: str) -> bool:
     return len(parts) >= 2 and parts[0].upper().startswith("HTTP/") and parts[1] == "200"
 
 
-async def _read_head(reader: asyncio.StreamReader, limit: int = 65536) -> bytes:
-    data = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=30)
+async def _read_head(
+    reader: asyncio.StreamReader,
+    limit: int = 65536,
+    timeout: float = 30.0,
+) -> bytes:
+    data = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
     if len(data) > limit:
         raise ValueError("HTTP header too large")
     return data
@@ -164,11 +168,11 @@ async def _open_through_hop(
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection(hop[0], hop[1]),
-        timeout=15,
+        timeout=8,
     )
     writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{hop[2]}\r\n".encode())
     await writer.drain()
-    head = await _read_head(reader)
+    head = await _read_head(reader, timeout=8)
     status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
     if not _is_http_200(status):
         writer.close()
@@ -186,7 +190,7 @@ async def _handshake_upstream(
         f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_header}\r\n".encode()
     )
     await writer.drain()
-    head = await _read_head(reader)
+    head = await _read_head(reader, timeout=10)
     status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
     if not _is_http_200(status):
         raise ConnectionError(f"upstream CONNECT failed: {status}")
@@ -278,7 +282,10 @@ async def _handle_client(
                 break
             except Exception as exc:
                 last_exc = exc
-                if hop is not None and not hop_connected:
+                if hop is not None and (
+                    not hop_connected
+                    or isinstance(exc, (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionResetError))
+                ):
                     _mark_hop_failed(hop)
                 if cand_writer is not None:
                     try:
