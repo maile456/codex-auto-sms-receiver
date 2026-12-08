@@ -234,3 +234,85 @@ def test_recover_interrupted_does_not_overwrite_succeeded_accounts(tmp_path: Pat
     assert active_acc["codex_status"] == "failed"
     assert "服务重启中断" in active_acc["codex_message"]
 
+
+def test_sqlite_wal_migration_and_crud(tmp_path: Path):
+    import json
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    legacy_id = MailboxStore._id("legacy@example.com")
+    (data_dir / "mailboxes.json").write_text(
+        json.dumps(
+            {
+                legacy_id: {
+                    "id": legacy_id,
+                    "email": "legacy@example.com",
+                    "source": "password_totp",
+                    "password": "secret",
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                    "codex_status": "success",
+                    "codex_message": "已完成",
+                    "phone_verified": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = MailboxStore(data_dir)
+    rows = store.list_accounts()
+    assert len(rows) == 1
+    assert rows[0]["email"] == "legacy@example.com"
+    assert (data_dir / "state.db").is_file()
+
+    assert store.update_codex("legacy@example.com", status="success", message="已验证")
+    reloaded = MailboxStore(data_dir)
+    assert reloaded.get_secret(email="legacy@example.com")["codex_message"] == "已验证"
+    assert reloaded.delete(legacy_id) is True
+    assert reloaded.list_accounts() == []
+
+
+def test_sse_events_endpoint_once(tmp_path: Path):
+    client, store, _ = _make_client(tmp_path)
+    store.import_text("password_totp", "sse@example.com----p1----JBSWY3DPEHPK3PXP")
+    resp = client.get("/api/events?once=1")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/event-stream"
+    body = resp.get_data(as_text=True)
+    assert "event: status" in body
+    assert '"total":1' in body
+
+
+def test_proxy_chain_hop_cooldown_and_http_200(tmp_path: Path):
+    import pytest
+    from src.proxy_chain import (
+        ProxyChainManager,
+        _is_hop_in_cooldown,
+        _is_http_200,
+        _mark_hop_failed,
+        _mark_hop_ok,
+    )
+
+    assert _is_http_200("HTTP/1.1 200 Connection established") is True
+    assert _is_http_200("HTTP/1.0 200 OK") is True
+    assert _is_http_200("HTTP/1.1 502 Bad Gateway 200") is False
+    assert _is_http_200("garbage 200") is False
+
+    hop = ("127.0.0.1", 29999, "")
+    _mark_hop_ok(hop)
+    assert _is_hop_in_cooldown(hop) is False
+    _mark_hop_failed(hop)
+    assert _is_hop_in_cooldown(hop) is True
+    _mark_hop_ok(hop)
+    assert _is_hop_in_cooldown(hop) is False
+
+    mgr = ProxyChainManager(tmp_path / "proxy-chain.json")
+    with pytest.raises(ValueError, match="65000"):
+        mgr.configure(
+            enabled=True,
+            first_hop="http://127.0.0.1:20001",
+            base_port=65001,
+            upstreams=["http://u:p@h1:1000", "http://u:p@h2:1000"],
+        )
+
+

@@ -873,6 +873,8 @@ class CodexJobManager:
             if failure_code in {"sms_no_balance", "sms_bad_key"}:
                 if str(pipeline.get("status") or "") == "running":
                     pipeline["status"] = "paused"
+                    pipeline["pause_requested"] = True
+                    pipeline["paused_at"] = _now()
                     pipeline["circuit_breaker_reason"] = (
                         "接码平台余额不足，已自动熔断暂停流水线"
                         if failure_code == "sms_no_balance"
@@ -885,6 +887,8 @@ class CodexJobManager:
                 pipeline["consecutive_proxy_errors"] = consec
                 if consec >= 5 and str(pipeline.get("status") or "") == "running":
                     pipeline["status"] = "paused"
+                    pipeline["pause_requested"] = True
+                    pipeline["paused_at"] = _now()
                     pipeline["circuit_breaker_reason"] = (
                         f"连续 {consec} 次代理连接中断，已自动熔断暂停流水线保护剩余账号"
                     )
@@ -1333,6 +1337,8 @@ class CodexJobManager:
                 status="running",
                 paused_at=None,
                 resumed_at=_now(),
+                consecutive_proxy_errors=0,
+                circuit_breaker_reason="",
             )
             self._persist_locked()
             return True

@@ -57,74 +57,105 @@ def _generic_code_url(email: str, credential: str) -> str:
 
 
 class MailboxStore:
-    """Private local store for already-registered account mailbox access."""
+    """Private local store for already-registered account mailbox access (SQLite WAL)."""
 
     def __init__(self, data_dir: Path):
+        from .sqlite_store import SqliteStateDB
+
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / "mailboxes.json"
+        self.db_path = self.data_dir / "state.db"
+        self._db = SqliteStateDB(self.db_path)
         self._lock = threading.RLock()
-        self._cache_sig: tuple[int, int] | None = None
+        self._cache_version: int = -1
+        self._version: int = 0
         self._cache_records: dict[str, dict] | None = None
+        self._json_sig: tuple[int, int] | None = None
+        self._migrated: bool = False
         self._last_backup_ts: float = 0.0
 
-    def _read(self, *, readonly: bool = False) -> dict[str, dict]:
+    def _sync_external_json_locked(self) -> None:
+        if not self.path.is_file():
+            self._migrated = True
+            return
         try:
             stat = self.path.stat()
-        except FileNotFoundError:
-            self._cache_sig = None
-            self._cache_records = None
-            return {}
-        except OSError as exc:
-            raise RuntimeError(f"无法读取邮箱素材: {exc}") from exc
-        sig = (stat.st_mtime_ns, stat.st_size)
-        if self._cache_sig == sig and self._cache_records is not None:
+            sig = (int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            return
+        if self._migrated and self._json_sig == sig:
+            return
+        should_import = (not self._migrated and self._db.count_accounts() == 0) or (
+            self._migrated and self._json_sig is not None and self._json_sig != sig
+        )
+        self._migrated = True
+        self._json_sig = sig
+        if not should_import:
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(raw, dict):
+            self._db.replace_all_accounts(raw)
+            self._version += 1
+            self._cache_records = deepcopy(raw)
+            self._cache_version = self._version
+
+    def _mirror_json_locked(self, records: Mapping[str, Mapping]) -> None:
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            temporary = self.data_dir / f".{self.path.name}.{secrets.token_hex(8)}.tmp"
+            with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+                json.dump(records, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.write("\n")
+                handle.flush()
+            os.replace(temporary, self.path)
+            stat = self.path.stat()
+            self._json_sig = (int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            pass
+
+    def _read(self, *, readonly: bool = False) -> dict[str, dict]:
+        self._sync_external_json_locked()
+        if self._cache_version == self._version and self._cache_records is not None:
             return self._cache_records if readonly else deepcopy(self._cache_records)
         try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            records = self._db.load_all_accounts()
+        except Exception as exc:
             raise RuntimeError(f"无法读取邮箱素材: {exc}") from exc
-        records = value if isinstance(value, dict) else {}
-        self._cache_sig = sig
+        self._cache_version = self._version
         self._cache_records = records
         return records if readonly else deepcopy(records)
 
     def _write(self, records: Mapping[str, Mapping]) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        temporary = self.data_dir / f".{self.path.name}.{secrets.token_hex(8)}.tmp"
-        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(records, handle, ensure_ascii=False, separators=(",", ":"))
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, self.path)
+        self._sync_external_json_locked()
+        self._db.replace_all_accounts(records)
+        self._version += 1
+        self._cache_version = self._version
+        self._cache_records = deepcopy(dict(records))
+        self._mirror_json_locked(records)
         self._maybe_backup()
-        try:
-            stat = self.path.stat()
-            self._cache_sig = (stat.st_mtime_ns, stat.st_size)
-            self._cache_records = deepcopy(dict(records))
-        except OSError:
-            self._cache_sig = None
-            self._cache_records = None
 
     def _maybe_backup(self) -> None:
         now = time.time()
-        if now - self._last_backup_ts < 3600 or not self.path.is_file():
+        if now - self._last_backup_ts < 3600 or not self.db_path.is_file():
             return
         self._last_backup_ts = now
         try:
             backup_dir = self.data_dir / "backups"
             backup_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-            target = backup_dir / f"mailboxes-{stamp}.json"
+            target = backup_dir / f"state-{stamp}.db"
             if not target.exists():
-                target.write_bytes(self.path.read_bytes())
-            existing = sorted(backup_dir.glob("mailboxes-*.json"))
+                self._db.backup_to(target)
+            existing = sorted(backup_dir.glob("state-*.db"))
             for stale in existing[:-5]:
                 try:
                     stale.unlink()
                 except OSError:
                     pass
-        except OSError:
+        except Exception:
             pass
 
     @staticmethod
@@ -544,6 +575,25 @@ class MailboxStore:
             self._write(records)
         return len(normalized)
 
+    def _upsert_one_locked(self, account_id: str, record: dict) -> None:
+        self._sync_external_json_locked()
+        self._db.upsert_account(account_id, record)
+        self._version += 1
+        if self._cache_records is not None:
+            self._cache_records[str(account_id)] = deepcopy(record)
+            self._cache_version = self._version
+        self._maybe_backup()
+
+    def _delete_one_locked(self, account_id: str) -> bool:
+        self._sync_external_json_locked()
+        removed = self._db.delete_account(account_id)
+        if removed:
+            self._version += 1
+            if self._cache_records is not None:
+                self._cache_records.pop(str(account_id), None)
+                self._cache_version = self._version
+        return removed
+
     def update_codex(
         self,
         email: str,
@@ -555,11 +605,12 @@ class MailboxStore:
         phone_number: str | None = None,
     ) -> bool:
         with self._lock:
-            records = self._read()
+            records = self._read(readonly=True)
             account_id = self._id(email)
-            record = records.get(account_id)
-            if record is None:
+            existing = records.get(account_id)
+            if existing is None:
                 return False
+            record = deepcopy(existing)
             record["codex_status"] = status
             record["codex_message"] = message
             if credential_path is not None:
@@ -571,14 +622,9 @@ class MailboxStore:
             if phone_number is not None:
                 record["phone_number"] = str(phone_number or "")
             record["updated_at"] = _now()
-            self._write(records)
+            self._upsert_one_locked(account_id, record)
             return True
 
     def delete(self, account_id: str) -> bool:
         with self._lock:
-            records = self._read()
-            if str(account_id) not in records:
-                return False
-            del records[str(account_id)]
-            self._write(records)
-            return True
+            return self._delete_one_locked(str(account_id))

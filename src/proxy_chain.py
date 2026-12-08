@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -123,6 +124,33 @@ def _split_hop(url: str) -> tuple[str, int, str] | None:
     return _split_upstream(url)
 
 
+_HOP_COOLDOWN_SECONDS = 60.0
+_PIPE_IDLE_TIMEOUT = 300.0
+_HOP_COOLDOWN_UNTIL: dict[tuple[str, int], float] = {}
+
+
+def _is_hop_in_cooldown(hop: tuple[str, int, str] | None) -> bool:
+    if hop is None:
+        return False
+    until = _HOP_COOLDOWN_UNTIL.get((hop[0], hop[1]), 0.0)
+    return until > time.monotonic()
+
+
+def _mark_hop_failed(hop: tuple[str, int, str] | None) -> None:
+    if hop is not None:
+        _HOP_COOLDOWN_UNTIL[(hop[0], hop[1])] = time.monotonic() + _HOP_COOLDOWN_SECONDS
+
+
+def _mark_hop_ok(hop: tuple[str, int, str] | None) -> None:
+    if hop is not None:
+        _HOP_COOLDOWN_UNTIL.pop((hop[0], hop[1]), None)
+
+
+def _is_http_200(status_line: str) -> bool:
+    parts = status_line.strip().split()
+    return len(parts) >= 2 and parts[0].upper().startswith("HTTP/") and parts[1] == "200"
+
+
 async def _read_head(reader: asyncio.StreamReader, limit: int = 65536) -> bytes:
     data = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=30)
     if len(data) > limit:
@@ -136,13 +164,13 @@ async def _open_through_hop(
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection(hop[0], hop[1]),
-        timeout=20,
+        timeout=15,
     )
     writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{hop[2]}\r\n".encode())
     await writer.drain()
     head = await _read_head(reader)
     status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
-    if " 200" not in status:
+    if not _is_http_200(status):
         writer.close()
         raise ConnectionError(f"first-hop CONNECT failed: {status}")
     return reader, writer
@@ -160,19 +188,25 @@ async def _handshake_upstream(
     await writer.drain()
     head = await _read_head(reader)
     status = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
-    if " 200" not in status:
+    if not _is_http_200(status):
         raise ConnectionError(f"upstream CONNECT failed: {status}")
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while True:
-            chunk = await reader.read(65536)
+            chunk = await asyncio.wait_for(reader.read(65536), timeout=_PIPE_IDLE_TIMEOUT)
             if not chunk:
                 break
             writer.write(chunk)
             await writer.drain()
-    except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError, OSError):
+    except (
+        ConnectionResetError,
+        BrokenPipeError,
+        asyncio.IncompleteReadError,
+        asyncio.TimeoutError,
+        OSError,
+    ):
         pass
     finally:
         try:
@@ -209,38 +243,50 @@ async def _handle_client(
             connect_target = f"{host}:{port}"
 
         hop_pool = hops or [None]
-        max_attempts = min(3, max(2, len(hop_pool)))
+        rotated = [
+            hop_pool[(hop_offset + idx) % len(hop_pool)]
+            for idx in range(len(hop_pool))
+        ]
+        ordered_hops = [h for h in rotated if not _is_hop_in_cooldown(h)] + [
+            h for h in rotated if _is_hop_in_cooldown(h)
+        ]
+        max_attempts = min(3, max(2, len(ordered_hops)))
         last_exc: Exception | None = None
         for attempt_idx in range(max_attempts):
-            hop = hop_pool[(hop_offset + attempt_idx) % len(hop_pool)]
+            hop = ordered_hops[attempt_idx % len(ordered_hops)]
             cand_writer: asyncio.StreamWriter | None = None
+            hop_connected = False
             try:
                 if hop is not None:
                     cand_reader, cand_writer = await _open_through_hop(
                         hop, f"{upstream[0]}:{upstream[1]}"
                     )
+                    hop_connected = True
                 else:
                     cand_reader, cand_writer = await asyncio.wait_for(
                         asyncio.open_connection(upstream[0], upstream[1]),
-                        timeout=20,
+                        timeout=15,
                     )
 
                 if is_connect:
                     await _handshake_upstream(
                         cand_reader, cand_writer, connect_target, upstream[2]
                     )
+                _mark_hop_ok(hop)
                 up_reader, up_writer = cand_reader, cand_writer
                 last_exc = None
                 break
             except Exception as exc:
                 last_exc = exc
+                if hop is not None and not hop_connected:
+                    _mark_hop_failed(hop)
                 if cand_writer is not None:
                     try:
                         cand_writer.close()
                     except Exception:
                         pass
                 if attempt_idx + 1 < max_attempts:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.3)
 
         if last_exc is not None or up_reader is None or up_writer is None:
             raise last_exc or ConnectionError("all proxy chain hops failed")
@@ -455,6 +501,8 @@ class ProxyChainManager:
         parsed_upstreams = parse_proxy_lines(upstreams)
         if enabled and not parsed_upstreams:
             raise ValueError("启用链式代理时至少需要填写 1 条第二跳上游代理")
+        if port_num + max(1, len(parsed_upstreams)) - 1 > 65535:
+            raise ValueError("起始端口加上代理数量超过了最大端口号 65535")
 
         cfg = {
             "enabled": bool(enabled),
