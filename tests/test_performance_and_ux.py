@@ -399,4 +399,33 @@ def test_stale_mailboxes_json_cannot_rollback_sqlite_credential(tmp_path: Path):
     assert acc["credential_path"] == str(cred)
 
 
+def test_hero_country_timeout_auto_cooldown(tmp_path: Path, monkeypatch):
+    import time as _time
+    from src.hero_sms import HeroSmsAdapter, _ActivationRoute, _RuntimeSmsCoordinator
+
+    cd_file = tmp_path / "hero-cooldown.json"
+    monkeypatch.setenv("HERO_SMS_COOLDOWN_FILE", str(cd_file))
+    adapter = HeroSmsAdapter(api_key="k")
+    dummy_mod = SimpleNamespace(logger=None)
+    coord = _RuntimeSmsCoordinator(dummy_mod, adapter, {"wait_for_sms_code": lambda *a, **k: None})
+    coord.remember("act-1", _ActivationRoute(country="56"))
+    coord.remember("act-2", _ActivationRoute(country="56"))
+
+    assert coord.wait_for_sms_code("act-1") is None
+    assert not coord._is_country_cooling("56", _time.monotonic(), coord._load_shared_timeout_cooldowns())
+    assert coord.wait_for_sms_code("act-2") is None
+    assert coord._is_country_cooling("56", _time.monotonic(), coord._load_shared_timeout_cooldowns())
+    assert cd_file.is_file()
+
+    # Cross-process / fresh coordinator immediately sees country 56 in cooldown
+    coord2 = _RuntimeSmsCoordinator(dummy_mod, adapter, {"wait_for_sms_code": lambda *a, **k: "123456"})
+    assert coord2._is_country_cooling("56", _time.monotonic(), coord2._load_shared_timeout_cooldowns())
+
+    # Receiving a valid code clears the cooldown
+    coord2.remember("act-3", _ActivationRoute(country="56"))
+    assert coord2.wait_for_sms_code("act-3") == "123456"
+    assert not coord2._is_country_cooling("56", _time.monotonic(), coord2._load_shared_timeout_cooldowns())
+
+
+
 

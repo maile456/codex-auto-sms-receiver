@@ -187,12 +187,19 @@ class BrowserSession:
             return {}
 
         cache_key = self.proxy or "__direct__"
+        now_mono = time.monotonic()
         with _GEO_CACHE_LOCK:
             cached = _GEO_CACHE.get(cache_key)
-            if cached is not None:
+            if isinstance(cached, tuple) and len(cached) == 2:
+                expires_at, cached_geo = cached
+                if expires_at > now_mono and isinstance(cached_geo, dict):
+                    return dict(cached_geo)
+            elif isinstance(cached, dict) and cached:
                 return dict(cached)
 
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        proxy_error_count = 0
+        last_proxy_exc = None
         for url in endpoints:
             try:
                 resp = self.session.get(url, headers=headers, timeout=timeout)
@@ -202,7 +209,7 @@ class BrowserSession:
                 geo = self._normalize_geo_response(data)
                 if geo.get("country") or geo.get("timezone"):
                     with _GEO_CACHE_LOCK:
-                        _GEO_CACHE[cache_key] = dict(geo)
+                        _GEO_CACHE[cache_key] = (time.monotonic() + 600.0, dict(geo))
                     logger.info(
                         "[指纹] 出口IP地理信息: ip=%s country=%s city=%s timezone=%s",
                         geo.get("ip") or "?", geo.get("country") or "?",
@@ -211,9 +218,24 @@ class BrowserSession:
                     return geo
             except Exception as exc:
                 logger.debug(f"[指纹] 出口 IP 地理检测失败 endpoint={url}: {type(exc).__name__}: {exc}")
+                err_text = f"{type(exc).__name__} {exc}".casefold()
+                if any(
+                    k in err_text
+                    for k in ("proxy", "curl: (56)", "curl: (7)", "curl: (28)", "timed out", "timeout", "connection")
+                ):
+                    proxy_error_count += 1
+                    last_proxy_exc = exc
                 continue
+        if self.proxy and endpoints and proxy_error_count >= len(endpoints) and last_proxy_exc is not None:
+            logger.warning(
+                "[指纹] 代理出口地理检测全部连接失败（%s/%s），快速中止以便切换健康代理: %s",
+                proxy_error_count,
+                len(endpoints),
+                type(last_proxy_exc).__name__,
+            )
+            raise last_proxy_exc
         with _GEO_CACHE_LOCK:
-            _GEO_CACHE[cache_key] = {}
+            _GEO_CACHE[cache_key] = (time.monotonic() + 60.0, {})
         return {}
 
     @staticmethod

@@ -15,6 +15,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping
 
@@ -391,6 +392,100 @@ class _RuntimeSmsCoordinator:
         self._country_cursor = 0
         self._price_cache: dict[tuple[str, str, str], tuple[float, list[Decimal], bool]] = {}
         self._oos_until: dict[str, float] = {}
+        self._timeout_streaks: dict[str, int] = {}
+        self._timeout_until: dict[str, float] = {}
+
+    @staticmethod
+    def _cooldown_file() -> Path | None:
+        explicit = str(os.getenv("HERO_SMS_COOLDOWN_FILE", "") or "").strip()
+        if explicit:
+            return Path(explicit)
+        data_dir = Path(__file__).resolve().parents[1] / "data"
+        if data_dir.is_dir():
+            return data_dir / "hero-country-cooldown.json"
+        return None
+
+    def _load_shared_timeout_cooldowns(self) -> dict[str, float]:
+        now_wall = time.time()
+        path = self._cooldown_file()
+        if path is None or not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        active: dict[str, float] = {}
+        for cid, entry in raw.items():
+            if isinstance(entry, dict):
+                until = float(entry.get("until") or 0.0)
+                if until > now_wall:
+                    active[str(cid)] = until
+        return active
+
+    def _record_country_outcome(self, country: str, *, ok: bool) -> None:
+        cid = str(country or "").strip()
+        if not cid:
+            return
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        cooldown_secs = 900.0
+        with self._lock:
+            if ok:
+                self._timeout_streaks.pop(cid, None)
+                self._timeout_until.pop(cid, None)
+            else:
+                streak = int(self._timeout_streaks.get(cid, 0)) + 1
+                self._timeout_streaks[cid] = streak
+                if streak >= 2:
+                    self._timeout_until[cid] = now_mono + cooldown_secs
+                    logger = getattr(self.module, "logger", None)
+                    if logger is not None:
+                        logger.warning(
+                            "[SMS:Hero] 国家 country=%s 连续 %s 次收码超时，自动降权冷却 %s 分钟",
+                            cid,
+                            streak,
+                            int(cooldown_secs // 60),
+                        )
+        path = self._cooldown_file()
+        if path is None:
+            return
+        try:
+            data: dict[str, Any] = {}
+            if path.is_file():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            # Prune expired entries
+            data = {
+                k: v
+                for k, v in data.items()
+                if isinstance(v, dict)
+                and (float(v.get("until") or 0.0) > now_wall or int(v.get("streak") or 0) > 0)
+            }
+            if ok:
+                data.pop(cid, None)
+            else:
+                prev = data.get(cid) if isinstance(data.get(cid), dict) else {}
+                streak = int(prev.get("streak") or 0) + 1
+                until = now_wall + cooldown_secs if streak >= 2 else float(prev.get("until") or 0.0)
+                data[cid] = {"streak": streak, "until": until, "updated_at": now_wall}
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _is_country_cooling(self, country: str, now_mono: float, shared: Mapping[str, float]) -> bool:
+        cid = str(country or "").strip()
+        if self._oos_until.get(cid, 0.0) > now_mono:
+            return True
+        if self._timeout_until.get(cid, 0.0) > now_mono:
+            return True
+        if shared.get(cid, 0.0) > time.time():
+            return True
+        return False
 
     def route_for(self, activation_id: Any) -> _ActivationRoute | None:
         key = str(activation_id or "").strip()
@@ -527,9 +622,14 @@ class _RuntimeSmsCoordinator:
         countries = self._hero_countries(country)
         if len(countries) > 1:
             now_mono = time.monotonic()
+            shared_cooldowns = self._load_shared_timeout_cooldowns()
             with self._lock:
-                in_stock = [c for c in countries if self._oos_until.get(c, 0.0) <= now_mono]
-                cooling = [c for c in countries if self._oos_until.get(c, 0.0) > now_mono]
+                in_stock = [
+                    c for c in countries if not self._is_country_cooling(c, now_mono, shared_cooldowns)
+                ]
+                cooling = [
+                    c for c in countries if self._is_country_cooling(c, now_mono, shared_cooldowns)
+                ]
             if in_stock:
                 countries = [*in_stock, *cooling]
         minimum = _env_price("HERO_SMS_MIN_PRICE")
@@ -684,7 +784,16 @@ class _RuntimeSmsCoordinator:
         return original(activation_id, *args, **kwargs)
 
     def wait_for_sms_code(self, activation_id: Any, *args: Any, **kwargs: Any):
-        return self._routed_call("wait_for_sms_code", activation_id, *args, **kwargs)
+        route = self.route_for(activation_id)
+        try:
+            code = self._routed_call("wait_for_sms_code", activation_id, *args, **kwargs)
+        except Exception:
+            if route is not None and route.country:
+                self._record_country_outcome(route.country, ok=False)
+            raise
+        if route is not None and route.country:
+            self._record_country_outcome(route.country, ok=bool(code))
+        return code
 
     def set_status(self, activation_id: Any, status: int, *args: Any, **kwargs: Any):
         result = self._routed_call("set_status", activation_id, status, *args, **kwargs)
