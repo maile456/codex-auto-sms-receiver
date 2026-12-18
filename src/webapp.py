@@ -558,7 +558,12 @@ def create_app(
                     _overview_cache["counts"],
                 )
 
+            sms_cost_summary, by_acct_cost = artifact_store.sms_cost_cache()
             accounts = _account_rows(jobs)
+            for acc in accounts:
+                c_info = by_acct_cost.get(str(acc.get("id") or "").strip().lower())
+                if c_info:
+                    acc.update(c_info)
             payload = {
                 "ok": True,
                 "browser_available": bool(settings.browser_executable),
@@ -571,6 +576,7 @@ def create_app(
                 ],
                 "pipeline": pipeline_ov,
                 "cooldown_retries": cooldowns,
+                "sms_cost": sms_cost_summary,
             }
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             etag = f'W/"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]}"'
