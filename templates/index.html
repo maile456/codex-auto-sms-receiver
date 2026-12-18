@@ -2,7 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#07111f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Codex Auto SMS Receiver</title>
   <style>
     :root{color-scheme:dark;--bg:#07111f;--panel:#0d1b2d;--panel2:#102238;--line:#21344d;--text:#e8f0fb;--muted:#8fa6c2;--accent:#46d5a7;--warn:#ffc96b;--danger:#ff7e8b}
@@ -105,6 +108,103 @@
     .proxy-probe-pill{padding:4px 8px;border-radius:8px;font-size:11px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;border:1px solid var(--line);background:#091626}
     .proxy-probe-pill.ok{border-color:#1f6f5b;color:#9cebcf;background:#0d2c28}
     .proxy-probe-pill.dead{border-color:#7f2d3a;color:#fecaca;background:#2f151c}
+    /* ---- Mobile Responsive Adaptation (<= 760px / <= 480px) ---- */
+    html,body{overflow-x:hidden;-webkit-tap-highlight-color:transparent}
+    .table-scroll,.pipeline-account-list,.log-file-list,.log-records,.sms-stats-records .table-scroll{-webkit-overflow-scrolling:touch}
+    @media(max-width:760px){
+      body{padding-bottom:calc(84px + env(safe-area-inset-bottom,0px))}
+      header{padding:12px 14px;gap:10px;flex-wrap:wrap}
+      h1{font-size:17px}
+      main{width:calc(100% - 16px);margin:12px auto 24px;gap:12px}
+      .card{border-radius:14px}
+      .head{padding:13px 14px}
+      .body{padding:13px 14px}
+      /* Prevent iOS Safari auto-zoom on form controls */
+      input[type=text],input[type=password],input[type=number],input[type=search],input[type=datetime-local],select,textarea{font-size:16px!important}
+      /* Compact top self-check & balance/cost bar */
+      .self-check-bar{padding:10px;margin-bottom:4px;gap:8px;border-radius:12px;background:#0a1829;border-color:var(--line)}
+      .self-check-items{width:100%;gap:6px;font-size:11px;overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px}
+      .self-check-items::-webkit-scrollbar{display:none}
+      .self-check-pill{flex:0 0 auto;padding:5px 10px;font-size:11px;white-space:nowrap}
+      #runSelfCheck{width:100%;min-height:36px;font-size:12px}
+      /* Native-style 5-tab bottom navigation bar */
+      .workspace-tabs{position:fixed;left:8px;right:8px;bottom:max(8px,env(safe-area-inset-bottom,0px));z-index:30;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;padding:4px;border:1px solid #2b4766;border-radius:16px;background:rgba(8,21,34,.94);backdrop-filter:blur(14px);box-shadow:0 12px 36px rgba(0,0,0,.65);overflow:visible}
+      .workspace-tab{min-width:0!important;min-height:50px;flex-direction:column!important;justify-content:center;gap:3px!important;padding:6px 2px!important;font-size:10px!important;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .workspace-tab .workspace-icon{width:18px;height:18px;flex:0 0 18px}
+      .workspace-tab.active::after{bottom:2px;width:20px}
+      /* Toast above bottom tab bar */
+      #toast{left:12px;right:12px;bottom:calc(74px + env(safe-area-inset-bottom,0px));max-width:none;z-index:40}
+      /* Quick filter pills: swipeable single row */
+      .quick-filter-pills{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:10px 12px 4px;gap:6px}
+      .quick-filter-pills::-webkit-scrollbar{display:none}
+      .quick-filter-pill{flex:0 0 auto;padding:6px 12px;font-size:12px;min-height:32px}
+      /* Account inventory mobile cards: full-width wrapped action bar */
+      .accounts-head{padding:13px 14px;gap:10px}
+      .account-tools{display:grid!important;grid-template-columns:1fr 1fr;gap:7px;width:100%}
+      .account-tools>button{min-height:38px;padding:7px 8px;font-size:12px}
+      .account-tools select{width:100%;min-height:38px}
+      .account-tools .account-time-filter{grid-column:1/-1;display:grid;grid-template-columns:64px minmax(0,1fr);align-items:center;gap:6px}
+      .account-tools .toolbar-search{grid-column:1/-1}
+      .table-scroll{max-height:none;border-radius:0}
+      .account-table tbody{padding:10px 10px 12px;gap:10px}
+      .account-table tr{grid-template-columns:28px minmax(0,1fr);gap:8px 10px;padding:12px}
+      .account-table .select-cell{grid-column:1;grid-row:1/3;padding-top:2px}
+      .account-table .account-main-cell{grid-column:2;grid-row:1}
+      .account-table .account-state-cell{grid-column:2;grid-row:2}
+      .account-table .account-import-time-cell{grid-column:1/3;grid-row:3;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+      .account-table .account-import-time-cell::before{margin-bottom:0;font-size:10px}
+      .account-table .account-time-cell{grid-column:1/3;grid-row:4;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+      .account-table .account-time-cell::before{margin-bottom:0;font-size:10px}
+      .account-table .account-action-cell{grid-column:1/3;grid-row:5;align-self:stretch;padding-top:9px;margin-top:2px;border-top:1px solid var(--line)}
+      .account-table .account-action-cell::before{display:none}
+      .account-actions{flex-wrap:wrap;white-space:normal;gap:6px}
+      .account-actions button,.account-actions .url-jump{flex:1 1 calc(33% - 6px);min-height:34px;padding:6px 8px;font-size:11px;text-align:center}
+      .account-email-line{flex-wrap:nowrap}
+      .account-email-line .account-email{font-size:13px}
+      /* Pipeline & config mobile polish */
+      .pipeline-head{padding:13px 14px;gap:10px}
+      .pipeline-launch{padding:13px 14px;gap:12px}
+      .pipeline-controls{padding:12px 14px;gap:10px}
+      .pipeline-progress{padding:12px 14px;gap:10px}
+      .pipeline-account-panel{margin:0 10px 12px}
+      .pipeline-account-head{padding:10px;gap:7px}
+      .pipeline-account-head button{min-height:34px;font-size:11px}
+      .provider-switcher{width:100%;display:grid;grid-template-columns:1fr 1fr}
+      .provider-switcher button{padding:8px 6px;font-size:12px}
+      .hero-step{padding:14px 12px}
+      .hero-flow-top{padding:12px}
+      .hero-save-area{position:static;padding:12px}
+      .hero-country-picker{grid-template-columns:1fr}
+      .hero-country-picker button{width:100%}
+      .hero-query-actions button{flex:1 1 100%;min-height:38px}
+      .otp-config-grid{grid-template-columns:1fr}
+      .seller-dashboard{grid-template-columns:1fr 1fr;padding:12px;gap:8px}
+      .seller-metric{padding:11px}
+      .seller-metric strong{font-size:20px}
+      .seller-toolbar,.seller-bulk{padding:11px 12px}
+      .seller-toolbar .seller-search{min-width:0;width:100%}
+      .proxy-node-grid{grid-template-columns:1fr;max-height:260px}
+      .proxy-node-del{width:30px;height:30px}
+      .config-checklist{padding:8px 12px;overflow-x:auto;flex-wrap:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+      .config-checklist::-webkit-scrollbar{display:none}
+      .setup-step-pill{flex:0 0 auto}
+      /* Dialogs & modals: mobile friendly height and buttons */
+      .material-dialog,.account-log-dialog{width:calc(100vw - 16px);max-width:none;max-height:88dvh;border-radius:14px}
+      .material-dialog-head{padding:13px 14px}
+      .material-dialog-body{padding:13px 14px;max-height:calc(88dvh - 120px);overflow-y:auto;-webkit-overflow-scrolling:touch}
+      .material-dialog-actions{padding:10px 14px;flex-wrap:wrap}
+      .material-dialog-actions button{flex:1 1 auto;min-height:38px}
+      .account-log-pre{max-height:52dvh;font-size:11px;padding:10px}
+      .account-format-dialog textarea{min-height:220px}
+    }
+    @media(max-width:460px){
+      .kv{grid-template-columns:1fr;gap:3px}
+      .account-tools{grid-template-columns:1fr}
+      .account-actions button,.account-actions .url-jump{flex:1 1 calc(50% - 6px)}
+      .seller-dashboard{grid-template-columns:1fr}
+      .hero-selected-row{gap:6px}
+      .hero-country-price-box{grid-column:1/-1;justify-self:start}
+    }
   </style>
 </head>
 <body>
