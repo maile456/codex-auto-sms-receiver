@@ -202,3 +202,44 @@ def test_proxy_chain_ewma_sorting() -> None:
     assert ordered[0] == fast_hop
     assert ordered[1] == slow_hop
     assert ordered[2] == dead_hop
+
+
+def test_hero_cost_efficiency_ranking_prefers_best_value_country(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cooldown_file = tmp_path / "hero-country-cooldown.json"
+    # Country 10 is cheap ($0.05) but terrible rate (0 ok, 4 fail -> score 0.285 -> eff 0.175)
+    # Country 43 is $0.075 with great rate (4 ok, 0 fail -> score 0.857 -> eff 0.0875)
+    # Country 54 is $0.10 untested (score 0.667 -> eff 0.15)
+    cooldown_file.write_text(
+        json.dumps(
+            {
+                "10": {"ok_count": 0, "fail_count": 4, "bad_phone_count": 0, "streak": 1, "until": 0, "updated_at": 9999999999},
+                "43": {"ok_count": 4, "fail_count": 0, "bad_phone_count": 0, "streak": 0, "until": 0, "updated_at": 9999999999},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERO_SMS_COOLDOWN_FILE", str(cooldown_file))
+    monkeypatch.setenv("HERO_SMS_COUNTRIES", "10,54,43")
+    monkeypatch.setenv("HERO_SMS_ACQUIRE_PRIORITY", "price")
+    monkeypatch.setenv("HERO_SMS_SMART_RANK", "1")
+    monkeypatch.setenv("HERO_SMS_MAX_PRICE", "0.12")
+
+    mod = _dummy_sms_module()
+    adapter = HeroSmsAdapter("test-key")
+    coord = _RuntimeSmsCoordinator(mod, adapter, {})
+    price_map = {"10": [Decimal("0.05")], "54": [Decimal("0.10")], "43": [Decimal("0.075")]}
+    coord._hero_price_candidates = lambda http, cid: (price_map[cid], True)  # type: ignore[method-assign]
+
+    tried: list[str] = []
+
+    def fake_request(http, params):
+        tried.append(str(params.get("country")))
+        return "ACCESS_NUMBER:ok-43:491783724750"
+
+    adapter.request = fake_request  # type: ignore[method-assign]
+    aid, phone, route = coord.acquire_hero(mock.MagicMock())
+    assert aid == "ok-43"
+    assert route.country == "43"
+    assert tried == ["43"]

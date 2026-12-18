@@ -722,9 +722,10 @@ class _RuntimeSmsCoordinator:
         country: str | None = None,
     ) -> tuple[str, str, _ActivationRoute]:
         countries = self._hero_countries(country)
+        shared_stats = self._load_shared_country_stats() if len(countries) > 1 else {}
+        cooling_set: set[str] = set()
         if len(countries) > 1:
             now_mono = time.monotonic()
-            shared_stats = self._load_shared_country_stats()
             now_wall = time.time()
             shared_cooldowns = {
                 cid: float(entry.get("until") or 0.0)
@@ -738,6 +739,7 @@ class _RuntimeSmsCoordinator:
                 cooling = [
                     c for c in countries if self._is_country_cooling(c, now_mono, shared_cooldowns)
                 ]
+            cooling_set = set(cooling)
             if in_stock:
                 if _env_boolean("HERO_SMS_SMART_RANK", True) and not str(country or "").strip():
                     in_stock = sorted(
@@ -768,6 +770,12 @@ class _RuntimeSmsCoordinator:
                 (max(prices) if priority == "price_high" and prices else None)
                 or (min(prices) if prices else None)
             )
+            score = self._country_score(shared_stats.get(country_id))
+            eff_cost = (
+                float(rank) / max(0.15, score)
+                if rank is not None
+                else None
+            )
             attempts.append(
                 {
                     "index": index,
@@ -775,14 +783,25 @@ class _RuntimeSmsCoordinator:
                     "prices": prices,
                     "catalog_known": catalog_known,
                     "rank": rank,
+                    "score": score,
+                    "eff_cost": eff_cost,
+                    "cooling": country_id in cooling_set,
                 }
             )
 
         if priority in {"price", "price_high"}:
+            smart_rank = _env_boolean("HERO_SMS_SMART_RANK", True)
             attempts.sort(
                 key=lambda item: (
+                    item["cooling"],
                     item["rank"] is None,
-                    -item["rank"] if priority == "price_high" and item["rank"] is not None else item["rank"] or Decimal(0),
+                    -item["rank"]
+                    if priority == "price_high" and item["rank"] is not None
+                    else (
+                        item["eff_cost"]
+                        if (priority == "price" and smart_rank and item["eff_cost"] is not None)
+                        else float(item["rank"] or Decimal(0))
+                    ),
                     item["index"],
                 )
             )
