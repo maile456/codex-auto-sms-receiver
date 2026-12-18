@@ -85,6 +85,34 @@ def _phone_digits(value: Any) -> str:
     return "".join(character for character in str(value or "") if character.isdigit())
 
 
+def _sms_max_phone_digits() -> int:
+    raw = str(os.getenv("SMS_MAX_PHONE_DIGITS", "13") or "13").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 13
+    return max(10, min(15, val))
+
+
+def validate_e164_phone(phone: Any, country: str = "") -> tuple[bool, str]:
+    """Pre-validate acquired phone digits before submitting to OpenAI/CloakBrowser.
+
+    OpenAI's web phone input truncates overlong numbers (e.g. 14-digit Indonesian
+    numbers), causing guaranteed 45s+ timeouts. Rejecting malformed or overlong
+    numbers immediately allows instant cancel/refund and fast retry.
+    """
+
+    digits = _phone_digits(phone)
+    if len(digits) < 8:
+        return False, f"号码过短(len={len(digits)})"
+    max_digits = _sms_max_phone_digits()
+    if len(digits) > max_digits:
+        return False, f"号码超长(len={len(digits)}>{max_digits}，易被前端截断)"
+    if len(set(digits)) <= 1:
+        return False, "号码全为重复数字"
+    return True, ""
+
+
 def _env_country_max_prices() -> dict[str, Decimal]:
     """Parse HERO_SMS_COUNTRY_MAX_PRICES (e.g. '56:0.10,52:0.13') into {country_id: Decimal}."""
 
@@ -405,8 +433,7 @@ class _RuntimeSmsCoordinator:
             return data_dir / "hero-country-cooldown.json"
         return None
 
-    def _load_shared_timeout_cooldowns(self) -> dict[str, float]:
-        now_wall = time.time()
+    def _load_shared_country_stats(self) -> dict[str, dict[str, Any]]:
         path = self._cooldown_file()
         if path is None or not path.is_file():
             return {}
@@ -416,37 +443,60 @@ class _RuntimeSmsCoordinator:
             return {}
         if not isinstance(raw, dict):
             return {}
-        active: dict[str, float] = {}
+        stats: dict[str, dict[str, Any]] = {}
         for cid, entry in raw.items():
             if isinstance(entry, dict):
-                until = float(entry.get("until") or 0.0)
-                if until > now_wall:
-                    active[str(cid)] = until
+                stats[str(cid)] = entry
+        return stats
+
+    def _load_shared_timeout_cooldowns(self) -> dict[str, float]:
+        now_wall = time.time()
+        stats = self._load_shared_country_stats()
+        active: dict[str, float] = {}
+        for cid, entry in stats.items():
+            until = float(entry.get("until") or 0.0)
+            if until > now_wall:
+                active[cid] = until
         return active
 
-    def _record_country_outcome(self, country: str, *, ok: bool) -> None:
+    @staticmethod
+    def _country_score(entry: Mapping[str, Any] | None) -> float:
+        """Bayesian smoothed reception score in (0, 1); untested countries start at 0.67."""
+        if not isinstance(entry, Mapping):
+            return 2.0 / 3.0
+        ok_count = max(0, int(entry.get("ok_count") or 0))
+        fail_count = max(0, int(entry.get("fail_count") or 0))
+        bad_phone = max(0, int(entry.get("bad_phone_count") or 0))
+        return (ok_count + 2.0) / (ok_count + fail_count + bad_phone * 2 + 3.0)
+
+    def _record_country_outcome(self, country: str, *, ok: bool, bad_phone: bool = False) -> None:
         cid = str(country or "").strip()
         if not cid:
             return
         now_mono = time.monotonic()
         now_wall = time.time()
-        cooldown_secs = 900.0
+        short_cooldown_secs = 900.0
+        long_cooldown_secs = 3600.0
         with self._lock:
             if ok:
                 self._timeout_streaks.pop(cid, None)
                 self._timeout_until.pop(cid, None)
+            elif bad_phone:
+                self._timeout_until[cid] = max(
+                    self._timeout_until.get(cid, 0.0), now_mono + short_cooldown_secs
+                )
             else:
                 streak = int(self._timeout_streaks.get(cid, 0)) + 1
                 self._timeout_streaks[cid] = streak
                 if streak >= 2:
-                    self._timeout_until[cid] = now_mono + cooldown_secs
+                    self._timeout_until[cid] = now_mono + short_cooldown_secs
                     logger = getattr(self.module, "logger", None)
                     if logger is not None:
                         logger.warning(
                             "[SMS:Hero] 国家 country=%s 连续 %s 次收码超时，自动降权冷却 %s 分钟",
                             cid,
                             streak,
-                            int(cooldown_secs // 60),
+                            int(short_cooldown_secs // 60),
                         )
         path = self._cooldown_file()
         if path is None:
@@ -457,20 +507,72 @@ class _RuntimeSmsCoordinator:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     data = loaded
-            # Prune expired entries
+            # Prune stale entries older than 7 days
+            cutoff = now_wall - 7 * 86400
             data = {
                 k: v
                 for k, v in data.items()
                 if isinstance(v, dict)
-                and (float(v.get("until") or 0.0) > now_wall or int(v.get("streak") or 0) > 0)
+                and (
+                    float(v.get("until") or 0.0) > now_wall
+                    or float(v.get("updated_at") or 0.0) > cutoff
+                )
             }
+            prev = data.get(cid) if isinstance(data.get(cid), dict) else {}
+            ok_count = int(prev.get("ok_count") or 0)
+            fail_count = int(prev.get("fail_count") or 0)
+            bad_phone_count = int(prev.get("bad_phone_count") or 0)
+            streak = int(prev.get("streak") or 0)
+            until = float(prev.get("until") or 0.0)
+
             if ok:
-                data.pop(cid, None)
+                ok_count += 1
+                streak = 0
+                until = 0.0
+            elif bad_phone:
+                bad_phone_count += 1
+                if bad_phone_count >= 2:
+                    until = max(until, now_wall + long_cooldown_secs)
+                    with self._lock:
+                        self._timeout_until[cid] = max(
+                            self._timeout_until.get(cid, 0.0), now_mono + long_cooldown_secs
+                        )
+                    logger = getattr(self.module, "logger", None)
+                    if logger is not None:
+                        logger.warning(
+                            "[SMS:Hero] 国家 country=%s 累计 %s 次号码格式不合规，自动拉黑冷却 %s 分钟",
+                            cid,
+                            bad_phone_count,
+                            int(long_cooldown_secs // 60),
+                        )
             else:
-                prev = data.get(cid) if isinstance(data.get(cid), dict) else {}
-                streak = int(prev.get("streak") or 0) + 1
-                until = now_wall + cooldown_secs if streak >= 2 else float(prev.get("until") or 0.0)
-                data[cid] = {"streak": streak, "until": until, "updated_at": now_wall}
+                fail_count += 1
+                streak += 1
+                if fail_count >= 5 and ok_count == 0:
+                    until = max(until, now_wall + long_cooldown_secs)
+                    with self._lock:
+                        self._timeout_until[cid] = max(
+                            self._timeout_until.get(cid, 0.0), now_mono + long_cooldown_secs
+                        )
+                    logger = getattr(self.module, "logger", None)
+                    if logger is not None:
+                        logger.warning(
+                            "[SMS:Hero] 国家 country=%s 收码率 0%% (%s 败 / 0 胜)，自动长冷却 %s 分钟",
+                            cid,
+                            fail_count,
+                            int(long_cooldown_secs // 60),
+                        )
+                elif streak >= 2:
+                    until = max(until, now_wall + short_cooldown_secs)
+
+            data[cid] = {
+                "ok_count": ok_count,
+                "fail_count": fail_count,
+                "bad_phone_count": bad_phone_count,
+                "streak": streak,
+                "until": until,
+                "updated_at": now_wall,
+            }
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, path)
@@ -622,7 +724,13 @@ class _RuntimeSmsCoordinator:
         countries = self._hero_countries(country)
         if len(countries) > 1:
             now_mono = time.monotonic()
-            shared_cooldowns = self._load_shared_timeout_cooldowns()
+            shared_stats = self._load_shared_country_stats()
+            now_wall = time.time()
+            shared_cooldowns = {
+                cid: float(entry.get("until") or 0.0)
+                for cid, entry in shared_stats.items()
+                if float(entry.get("until") or 0.0) > now_wall
+            }
             with self._lock:
                 in_stock = [
                     c for c in countries if not self._is_country_cooling(c, now_mono, shared_cooldowns)
@@ -631,6 +739,11 @@ class _RuntimeSmsCoordinator:
                     c for c in countries if self._is_country_cooling(c, now_mono, shared_cooldowns)
                 ]
             if in_stock:
+                if _env_boolean("HERO_SMS_SMART_RANK", True) and not str(country or "").strip():
+                    in_stock = sorted(
+                        in_stock,
+                        key=lambda c: (-self._country_score(shared_stats.get(c)), countries.index(c)),
+                    )
                 countries = [*in_stock, *cooling]
         minimum = _env_price("HERO_SMS_MIN_PRICE")
         maximum = _env_price("HERO_SMS_MAX_PRICE", "SMS_MAX_PRICE")
@@ -677,6 +790,8 @@ class _RuntimeSmsCoordinator:
         last_error: Exception | None = None
         for attempt in attempts:
             country_had_no_numbers = False
+            country_bad_phone = False
+            country_max = country_max_prices.get(attempt["country"]) or maximum
             prices: list[Decimal | None] = list(attempt["prices"])
             if not prices:
                 # A minimum cannot be enforced by Hero's legacy getNumber API
@@ -686,14 +801,24 @@ class _RuntimeSmsCoordinator:
                 if minimum is not None:
                     continue
                 prices = [None]
+            elif (
+                minimum is None
+                and country_max is not None
+                and _env_boolean("HERO_SMS_TIER_STEP_UP", True)
+                and all(p < country_max for p in prices if p is not None)
+            ):
+                # When getPrices returns stale cheap tiers that yield NO_NUMBERS,
+                # allow one final capped probe up to country_max without fixedPrice.
+                prices.append(None)
             for price in prices:
+                if country_bad_phone:
+                    break
                 for action in ("getNumber", "getNumberV2"):
                     params: dict[str, Any] = {
                         "action": action,
                         "service": service or HERO_SMS_SERVICE_CODE,
                         "country": attempt["country"],
                     }
-                    country_max = country_max_prices.get(attempt["country"]) or maximum
                     if price is not None:
                         params["maxPrice"] = _price_text(price)
                         params["fixedPrice"] = "true"
@@ -734,6 +859,31 @@ class _RuntimeSmsCoordinator:
                         continue
                     activation_id = parts[1].strip()
                     phone = _phone_digits(parts[2])
+                    valid_phone, invalid_reason = validate_e164_phone(phone, attempt["country"])
+                    if not valid_phone:
+                        logger = getattr(self.module, "logger", None)
+                        if logger is not None:
+                            logger.warning(
+                                "[SMS:Hero] 拒绝不合规号码 country=%s len=%s (%s)，秒取消换号 activation_id=%s",
+                                attempt["country"],
+                                len(phone),
+                                invalid_reason,
+                                activation_id,
+                            )
+                        self.remember(
+                            activation_id,
+                            _ActivationRoute(
+                                status_action="getStatusV2" if action == "getNumberV2" else "getStatus",
+                                country=attempt["country"],
+                            ),
+                        )
+                        self.cancel(activation_id, http=http, background=True)
+                        self._record_country_outcome(attempt["country"], ok=False, bad_phone=True)
+                        last_error = getattr(self.module, "SmsNoNumbersError", HeroSmsNoNumbersError)(
+                            f"Hero-SMS country={attempt['country']} {invalid_reason}"
+                        )
+                        country_bad_phone = True
+                        break
                     acquired = getattr(self.module, "_ACQUIRED_AT", None)
                     if isinstance(acquired, dict):
                         acquired[activation_id] = time.time()
@@ -745,7 +895,9 @@ class _RuntimeSmsCoordinator:
                         logger.info(
                             "[SMS:Hero] acquired country=%s price=%s action=%s activation_id=%s",
                             attempt["country"],
-                            _price_text(price) if price is not None else "auto",
+                            _price_text(price) if price is not None else (
+                                _price_text(country_max) if country_max is not None else "auto"
+                            ),
                             action,
                             activation_id,
                         )
@@ -964,4 +1116,5 @@ __all__ = [
     "HeroSmsNoNumbersError",
     "HeroSmsPatch",
     "install_hero_sms_patch",
+    "validate_e164_phone",
 ]

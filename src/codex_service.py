@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable
 
 from .artifact_store import _redact_log_text
 from .mailbox_store import MailboxStore
+from .notifier import alert_config_snapshot, send_webhook_alert
 from .settings import Settings
 from .sms_config import normalize_hero_countries
 from .upstream_location import resolve_upstream_root
@@ -988,17 +989,47 @@ class CodexJobManager:
             return
 
         failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
+        has_hero_key = bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
+        has_getatext_key = bool(_project_env(self.settings.project_root, "GETATEXT_API_KEY", "").strip())
+        sms_auto_failover = (
+            _project_env(self.settings.project_root, "SMS_AUTO_FAILOVER", "1").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        default_sms_provider = (
+            _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower() or "hero"
+        )
+        active_sms_provider = str(job.get("force_sms_provider") or "").strip().lower() or default_sms_provider
+        alt_sms_provider = ""
+        if (
+            sms_auto_failover
+            and failure_code in {"sms_no_numbers", "sms_no_balance"}
+            and not bool(job.get("reauth"))
+            and not str(job.get("force_sms_provider") or "").strip()
+        ):
+            if active_sms_provider == "hero" and has_getatext_key:
+                alt_sms_provider = "getatext"
+            elif active_sms_provider == "getatext" and has_hero_key:
+                alt_sms_provider = "hero"
+
         if isinstance(pipeline, dict):
-            if failure_code in {"sms_no_balance", "sms_bad_key"}:
+            if failure_code in {"sms_no_balance", "sms_bad_key"} and not alt_sms_provider:
                 if str(pipeline.get("status") or "") == "running":
                     pipeline["status"] = "paused"
                     pipeline["pause_requested"] = True
                     pipeline["paused_at"] = _now()
-                    pipeline["circuit_breaker_reason"] = (
+                    reason = (
                         "接码平台余额不足，已自动熔断暂停流水线"
                         if failure_code == "sms_no_balance"
                         else "接码平台 API Key 无效，已自动熔断暂停流水线"
                     )
+                    pipeline["circuit_breaker_reason"] = reason
+                    if alert_config_snapshot(self.settings.project_root).get("on_circuit_breaker"):
+                        send_webhook_alert(
+                            "Codex 接码机熔断告警",
+                            f"{reason}\n触发账号：{job.get('email') or '-'}\n原因：{message[:200]}",
+                            project_root=self.settings.project_root,
+                            dedupe_key=f"cb:{failure_code}",
+                        )
             elif failure_code == "transient_network" and any(
                 k in message.casefold() for k in ("proxy", "curl: (56)", "curl: (7)", "bad gateway")
             ):
@@ -1008,9 +1039,15 @@ class CodexJobManager:
                     pipeline["status"] = "paused"
                     pipeline["pause_requested"] = True
                     pipeline["paused_at"] = _now()
-                    pipeline["circuit_breaker_reason"] = (
-                        f"连续 {consec} 次代理连接中断，已自动熔断暂停流水线保护剩余账号"
-                    )
+                    reason = f"连续 {consec} 次代理连接中断，已自动熔断暂停流水线保护剩余账号"
+                    pipeline["circuit_breaker_reason"] = reason
+                    if alert_config_snapshot(self.settings.project_root).get("on_circuit_breaker"):
+                        send_webhook_alert(
+                            "Codex 接码机代理熔断告警",
+                            f"{reason}\n最后错误：{message[:200]}",
+                            project_root=self.settings.project_root,
+                            dedupe_key="cb:proxy",
+                        )
             else:
                 pipeline["consecutive_proxy_errors"] = 0
         if assigned_proxy and (
@@ -1030,7 +1067,6 @@ class CodexJobManager:
             )
         ):
             self._proxy_router.record_failure(assigned_proxy, f"{failure_code} {message[:120]}")
-        has_hero_key = bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
         has_cloak_license = bool(
             _project_env(self.settings.project_root, "CLOAK_LICENSE_KEY", "").strip()
             or _project_env(self.settings.project_root, "CLOAKBROWSER_LICENSE_KEY", "").strip()
@@ -1056,7 +1092,23 @@ class CodexJobManager:
             and has_hero_key
         )
         fast_retry_delay: int | None = None
-        if auto_cloak_on_409:
+        if alt_sms_provider:
+            job["force_sms_provider"] = alt_sms_provider
+            retryable = True
+            minimum_delay = 5
+            fast_retry_delay = 5
+            if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
+                job["max_attempts"] = int(job.get("attempt") or 1) + 1
+            reason_tag = "余额不足" if failure_code == "sms_no_balance" else "无可用号码"
+            message = f"{active_sms_provider} {reason_tag}，已自动熔断切换 {alt_sms_provider} 重试：{message}"
+            if failure_code == "sms_no_balance" and alert_config_snapshot(self.settings.project_root).get("on_circuit_breaker"):
+                send_webhook_alert(
+                    "Codex 接码机平台自动切换",
+                    f"主平台 {active_sms_provider} 余额不足，已自动切换至备用平台 {alt_sms_provider} 继续运行。",
+                    project_root=self.settings.project_root,
+                    dedupe_key=f"failover:{active_sms_provider}:{alt_sms_provider}",
+                )
+        elif auto_cloak_on_409:
             job["force_driver"] = "cloak"
             if has_hero_key:
                 job["force_sms_provider"] = "hero"
@@ -1289,6 +1341,18 @@ class CodexJobManager:
                     pipeline["finished_at"] = _now()
                     self._persist_locked()
                     pipeline_finished = True
+                    if alert_config_snapshot(self.settings.project_root).get("on_batch_complete"):
+                        ok_cnt = sum(1 for j in jobs if j.get("status") == "succeeded")
+                        fail_cnt = sum(1 for j in jobs if j.get("status") == "failed")
+                        stop_cnt = sum(1 for j in jobs if j.get("status") == "stopped")
+                        status_cn = "已停止" if pipeline["status"] == "stopped" else "已完成"
+                        send_webhook_alert(
+                            f"Codex 接码批次{status_cn}",
+                            f"批次 {pipeline_id[:8]} {status_cn}：成功 {ok_cnt} · 失败 {fail_cnt} · 停止 {stop_cnt} / 共 {len(jobs)} 个账号",
+                            project_root=self.settings.project_root,
+                            dedupe_key=f"batch:{pipeline_id}",
+                            min_interval_seconds=10.0,
+                        )
 
             if timed_out_worker_pids:
                 for worker_pid in set(timed_out_worker_pids):

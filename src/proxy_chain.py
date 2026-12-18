@@ -125,25 +125,99 @@ def _split_hop(url: str) -> tuple[str, int, str] | None:
 
 
 _HOP_COOLDOWN_SECONDS = 60.0
+_HOP_PROBE_INTERVAL_SECONDS = 30.0
 _PIPE_IDLE_TIMEOUT = 300.0
 _HOP_COOLDOWN_UNTIL: dict[tuple[str, int], float] = {}
+_HOP_HEALTH: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def _hop_key(hop: tuple[str, int, str]) -> tuple[str, int]:
+    return (hop[0], hop[1])
 
 
 def _is_hop_in_cooldown(hop: tuple[str, int, str] | None) -> bool:
     if hop is None:
         return False
-    until = _HOP_COOLDOWN_UNTIL.get((hop[0], hop[1]), 0.0)
+    until = _HOP_COOLDOWN_UNTIL.get(_hop_key(hop), 0.0)
     return until > time.monotonic()
 
 
-def _mark_hop_failed(hop: tuple[str, int, str] | None) -> None:
+def _mark_hop_failed(hop: tuple[str, int, str] | None, error: str = "") -> None:
     if hop is not None:
-        _HOP_COOLDOWN_UNTIL[(hop[0], hop[1])] = time.monotonic() + _HOP_COOLDOWN_SECONDS
+        key = _hop_key(hop)
+        now = time.monotonic()
+        _HOP_COOLDOWN_UNTIL[key] = now + _HOP_COOLDOWN_SECONDS
+        rec = _HOP_HEALTH.setdefault(
+            key,
+            {"healthy": False, "ewma_ms": None, "consecutive_failures": 0, "last_probe_at": 0.0, "last_error": ""},
+        )
+        rec["healthy"] = False
+        rec["consecutive_failures"] = int(rec.get("consecutive_failures") or 0) + 1
+        rec["last_probe_at"] = time.time()
+        if error:
+            rec["last_error"] = error[:120]
 
 
-def _mark_hop_ok(hop: tuple[str, int, str] | None) -> None:
+def _mark_hop_ok(hop: tuple[str, int, str] | None, latency_ms: float | None = None) -> None:
     if hop is not None:
-        _HOP_COOLDOWN_UNTIL.pop((hop[0], hop[1]), None)
+        key = _hop_key(hop)
+        _HOP_COOLDOWN_UNTIL.pop(key, None)
+        rec = _HOP_HEALTH.setdefault(
+            key,
+            {"healthy": True, "ewma_ms": None, "consecutive_failures": 0, "last_probe_at": 0.0, "last_error": ""},
+        )
+        rec["healthy"] = True
+        rec["consecutive_failures"] = 0
+        rec["last_probe_at"] = time.time()
+        rec["last_error"] = ""
+        if latency_ms is not None and latency_ms >= 0:
+            prev = rec.get("ewma_ms")
+            rec["ewma_ms"] = round(latency_ms if prev is None else (0.3 * latency_ms + 0.7 * float(prev)), 1)
+
+
+def _sort_hops_by_health(
+    hop_pool: list[tuple[str, int, str] | None],
+    hop_offset: int,
+) -> list[tuple[str, int, str] | None]:
+    """Order healthy hops by lowest EWMA latency first, cooling hops last."""
+    rotated = [
+        hop_pool[(hop_offset + idx) % len(hop_pool)]
+        for idx in range(len(hop_pool))
+    ]
+    if len(rotated) <= 1:
+        return rotated
+
+    def _rank(item: tuple[int, tuple[str, int, str] | None]) -> tuple[int, float, int]:
+        idx, hop = item
+        if hop is None:
+            return (0, 0.0, idx)
+        cooling = 1 if _is_hop_in_cooldown(hop) else 0
+        rec = _HOP_HEALTH.get(_hop_key(hop))
+        ewma = float(rec["ewma_ms"]) if rec and rec.get("ewma_ms") is not None else 500.0
+        return (cooling, ewma, idx)
+
+    return [hop for _, hop in sorted(enumerate(rotated), key=_rank)]
+
+
+async def _probe_single_hop(hop: tuple[str, int, str], timeout: float = 4.0) -> tuple[bool, float, str]:
+    t0 = time.monotonic()
+    writer: asyncio.StreamWriter | None = None
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(hop[0], hop[1]), timeout=timeout)
+        ms = (time.monotonic() - t0) * 1000.0
+        _mark_hop_ok(hop, latency_ms=ms)
+        return True, ms, ""
+    except Exception as exc:
+        ms = (time.monotonic() - t0) * 1000.0
+        err = type(exc).__name__
+        _mark_hop_failed(hop, error=err)
+        return False, ms, err
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
 
 
 def _is_http_200(status_line: str) -> bool:
@@ -247,19 +321,14 @@ async def _handle_client(
             connect_target = f"{host}:{port}"
 
         hop_pool = hops or [None]
-        rotated = [
-            hop_pool[(hop_offset + idx) % len(hop_pool)]
-            for idx in range(len(hop_pool))
-        ]
-        ordered_hops = [h for h in rotated if not _is_hop_in_cooldown(h)] + [
-            h for h in rotated if _is_hop_in_cooldown(h)
-        ]
+        ordered_hops = _sort_hops_by_health(hop_pool, hop_offset)
         max_attempts = min(3, max(2, len(ordered_hops)))
         last_exc: Exception | None = None
         for attempt_idx in range(max_attempts):
             hop = ordered_hops[attempt_idx % len(ordered_hops)]
             cand_writer: asyncio.StreamWriter | None = None
             hop_connected = False
+            hop_t0 = time.monotonic()
             try:
                 if hop is not None:
                     cand_reader, cand_writer = await _open_through_hop(
@@ -276,7 +345,7 @@ async def _handle_client(
                     await _handshake_upstream(
                         cand_reader, cand_writer, connect_target, upstream[2]
                     )
-                _mark_hop_ok(hop)
+                _mark_hop_ok(hop, latency_ms=(time.monotonic() - hop_t0) * 1000.0)
                 up_reader, up_writer = cand_reader, cand_writer
                 last_exc = None
                 break
@@ -286,7 +355,7 @@ async def _handle_client(
                     not hop_connected
                     or isinstance(exc, (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionResetError))
                 ):
-                    _mark_hop_failed(hop)
+                    _mark_hop_failed(hop, error=type(exc).__name__)
                 if cand_writer is not None:
                     try:
                         cand_writer.close()
@@ -341,6 +410,8 @@ class ProxyChainManager:
         self._thread: threading.Thread | None = None
         self._servers: list[asyncio.AbstractServer] = []
         self._active_proxies: list[str] = []
+        self._active_hops: list[tuple[str, int, str]] = []
+        self._probe_task: asyncio.Task[Any] | None = None
         self._last_error: str = ""
         atexit.register(self.stop)
 
@@ -381,10 +452,25 @@ class ProxyChainManager:
     def status(self) -> dict[str, Any]:
         with self._lock:
             cfg = self.load_config()
+            hop_health: list[dict[str, Any]] = []
+            for hop in self._active_hops:
+                rec = _HOP_HEALTH.get(_hop_key(hop)) or {}
+                hop_health.append(
+                    {
+                        "host": hop[0],
+                        "port": hop[1],
+                        "healthy": bool(rec.get("healthy", not _is_hop_in_cooldown(hop))),
+                        "cooling": _is_hop_in_cooldown(hop),
+                        "ewma_ms": rec.get("ewma_ms"),
+                        "consecutive_failures": int(rec.get("consecutive_failures") or 0),
+                        "last_error": str(rec.get("last_error") or ""),
+                    }
+                )
             return {
                 "enabled": cfg["enabled"],
                 "running": bool(self._servers),
                 "first_hop": cfg["first_hop"],
+                "first_hop_health": hop_health,
                 "base_port": cfg["base_port"],
                 "upstreams": list(cfg["upstreams"]),
                 "masked_upstreams": [mask_proxy_url(u) for u in cfg["upstreams"]],
@@ -415,11 +501,20 @@ class ProxyChainManager:
         with self._lock:
             loop = self._loop
             servers = list(self._servers)
+            probe_task = self._probe_task
             self._servers = []
             self._active_proxies = []
+            self._active_hops = []
+            self._probe_task = None
             self._last_error = ""
-            if loop is not None and servers and loop.is_running():
+            if loop is not None and (servers or probe_task is not None) and loop.is_running():
                 async def _close_all() -> None:
+                    if probe_task is not None and not probe_task.done():
+                        probe_task.cancel()
+                        try:
+                            await probe_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
                     for srv in servers:
                         srv.close()
                         try:
@@ -471,17 +566,69 @@ class ProxyChainManager:
                         srv.close()
                     raise
 
+            async def _probe_hops_loop(monitored_hops: list[tuple[str, int, str]]) -> None:
+                all_down_rounds = 0
+                project_root = self.config_path.parent.parent
+                while True:
+                    try:
+                        results = await asyncio.gather(
+                            *(_probe_single_hop(h, timeout=4.0) for h in monitored_hops),
+                            return_exceptions=True,
+                        )
+                        healthy_cnt = sum(
+                            1 for r in results if isinstance(r, tuple) and bool(r[0])
+                        )
+                        if healthy_cnt == 0:
+                            all_down_rounds += 1
+                            if all_down_rounds >= 2:
+                                LOGGER.warning(
+                                    "Proxy chain all %s first-hop(s) unreachable (round %s)",
+                                    len(monitored_hops),
+                                    all_down_rounds,
+                                )
+                                try:
+                                    from .notifier import send_webhook_alert
+
+                                    hops_desc = ", ".join(f"{h[0]}:{h[1]}" for h in monitored_hops[:5])
+                                    send_webhook_alert(
+                                        "链式代理第一跳全挂告警",
+                                        f"所有 {len(monitored_hops)} 个第一跳节点连续探活失败：{hops_desc}",
+                                        project_root=project_root,
+                                        dedupe_key="proxy_chain:all_hops_down",
+                                        min_interval_seconds=300.0,
+                                    )
+                                except Exception:
+                                    pass
+                        else:
+                            all_down_rounds = 0
+                    except asyncio.CancelledError:
+                        return
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.sleep(_HOP_PROBE_INTERVAL_SECONDS)
+                    except asyncio.CancelledError:
+                        return
+
             try:
                 fut = asyncio.run_coroutine_threadsafe(_bind_all(), loop)
                 servers, local_urls = fut.result(timeout=10)
                 self._servers = servers
                 self._active_proxies = local_urls
+                real_hops = [h for h in hop_specs if h is not None]
+                self._active_hops = real_hops
+                if real_hops:
+                    async def _start_prober() -> asyncio.Task[Any]:
+                        return asyncio.create_task(_probe_hops_loop(real_hops))
+
+                    self._probe_task = asyncio.run_coroutine_threadsafe(_start_prober(), loop).result(timeout=5)
                 self._last_error = ""
                 LOGGER.info(
-                    "Proxy chain started: %s ports (%s..%s)",
+                    "Proxy chain started: %s ports (%s..%s), %s first-hop(s) monitored",
                     len(local_urls),
                     base_port,
                     base_port + len(local_urls) - 1,
+                    len(real_hops),
                 )
             except Exception as exc:
                 self._last_error = f"启动链式代理失败: {exc}"

@@ -2436,6 +2436,29 @@ def create_app(
                 hero_res = f_hero.result(timeout=10)
             except Exception as exc:
                 hero_res = {"configured": True, "balance": None, "error": type(exc).__name__}
+        try:
+            from .notifier import alert_config_snapshot, send_webhook_alert
+
+            acfg = alert_config_snapshot(settings.project_root)
+            threshold = float(acfg.get("low_balance_usd") or 0.0)
+            if acfg.get("webhook_configured") and threshold > 0:
+                for label, item in (("Getatext", gt_res), ("HeroSMS", hero_res)):
+                    bal_raw = item.get("balance")
+                    if bal_raw is not None:
+                        try:
+                            bal_val = float(str(bal_raw).replace("$", "").strip())
+                        except ValueError:
+                            continue
+                        if bal_val < threshold:
+                            send_webhook_alert(
+                                f"接码平台低余额告警 ({label})",
+                                f"{label} 当前余额 ${bal_val:.4f}，已低于告警阈值 ${threshold:.2f}，请及时充值。",
+                                project_root=settings.project_root,
+                                dedupe_key=f"low_balance:{label.lower()}",
+                                min_interval_seconds=3600.0,
+                            )
+        except Exception:
+            pass
         return jsonify({"ok": True, "getatext": gt_res, "hero": hero_res})
 
     from .routes_proxy import create_proxy_blueprint
@@ -2597,6 +2620,85 @@ def create_app(
                 "runtime_config": codex_manager.runtime_config(),
             }
         )
+
+    @app.get("/api/alerts/config")
+    def get_alerts_config():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "告警配置仅允许在已鉴权或本机 WebUI 查看"}), 403
+        from .notifier import alert_config_snapshot
+
+        return jsonify({"ok": True, "alerts": alert_config_snapshot(settings.project_root)})
+
+    @app.post("/api/alerts/config")
+    def save_alerts_config():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "告警配置仅允许在已鉴权或本机 WebUI 修改"}), 403
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请提交 JSON 对象"}), 400
+        updates: dict[str, str] = {}
+        if "webhook_url" in data:
+            updates["ALERT_WEBHOOK_URL"] = str(data.get("webhook_url") or "").strip()
+        if "telegram_chat_id" in data:
+            updates["ALERT_TELEGRAM_CHAT_ID"] = str(data.get("telegram_chat_id") or "").strip()
+        if "low_balance_usd" in data:
+            try:
+                val = max(0.0, float(data.get("low_balance_usd")))
+                updates["ALERT_LOW_BALANCE_USD"] = f"{val:.2f}"
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "low_balance_usd 必须是数字"}), 400
+        if "on_batch_complete" in data:
+            updates["ALERT_ON_BATCH_COMPLETE"] = "1" if bool(data.get("on_batch_complete")) else "0"
+        if "on_circuit_breaker" in data:
+            updates["ALERT_ON_CIRCUIT_BREAKER"] = "1" if bool(data.get("on_circuit_breaker")) else "0"
+        if "sms_auto_failover" in data:
+            updates["SMS_AUTO_FAILOVER"] = "1" if bool(data.get("sms_auto_failover")) else "0"
+        if updates:
+            env_path = settings.project_root / ".env"
+            try:
+                lines = (
+                    env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if env_path.is_file()
+                    else []
+                )
+                seen: set[str] = set()
+                out: list[str] = []
+                for line in lines:
+                    if "=" in line and not line.strip().startswith("#"):
+                        k = line.split("=", 1)[0].strip()
+                        if k in updates:
+                            out.append(f"{k}={updates[k]}")
+                            seen.add(k)
+                            continue
+                    out.append(line)
+                for k, v in updates.items():
+                    if k not in seen:
+                        out.append(f"{k}={v}")
+                env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+                for k, v in updates.items():
+                    os.environ[k] = v
+            except OSError as exc:
+                return jsonify({"ok": False, "error": f"无法写入 .env：{exc}"}), 500
+        from .notifier import alert_config_snapshot
+
+        return jsonify({"ok": True, "alerts": alert_config_snapshot(settings.project_root)})
+
+    @app.post("/api/alerts/test")
+    def test_alerts_webhook():
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "告警测试仅允许在已鉴权或本机 WebUI 执行"}), 403
+        data = request.get_json(silent=True) or {}
+        override_url = str(data.get("webhook_url") or "").strip() if isinstance(data, dict) else ""
+        from .notifier import send_webhook_alert
+
+        res = send_webhook_alert(
+            "Codex 接码机测试通知",
+            "Webhook 告警通道连接正常，将在低余额、代理异常熔断或批次完成时推送。",
+            project_root=settings.project_root,
+            webhook_url=override_url,
+            async_send=False,
+        )
+        return jsonify(res), (200 if res.get("ok") else 400)
 
     @app.post("/api/sms-config/reveal")
     def reveal_sms_credential():

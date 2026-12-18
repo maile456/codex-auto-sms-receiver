@@ -270,6 +270,18 @@ class _RuntimeGetatextCoordinator:
         http = http or self.module._http()
         try:
             activation_id, phone, price = self.adapter.rent_number(http, service=service)
+            if len(phone) != 11 or not phone.startswith("1"):
+                logger = getattr(self.module, "logger", None)
+                if logger is not None:
+                    logger.warning(
+                        "[SMS:Getatext] 拒绝不合规 US 号码 len=%s，秒取消换号 activation_id=%s",
+                        len(phone),
+                        activation_id,
+                    )
+                self.cancel(activation_id, http=http, background=True)
+                raise self.adapter._no_numbers_error(
+                    f"Getatext 返回不合规 US 号码 (len={len(phone)})"
+                )
             acquired = getattr(self.module, "_ACQUIRED_AT", None)
             if isinstance(acquired, dict):
                 acquired[activation_id] = time.time()
