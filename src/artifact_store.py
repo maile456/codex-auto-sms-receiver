@@ -4,8 +4,10 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -138,9 +140,10 @@ _TIMELINE_LEVEL_FILTERS = {"important", "all", "problem", "warn", "info"}
 _ACCOUNT_LOG_NAME = re.compile(r"^codex-(?P<account_id>[0-9a-f]{24})-", re.IGNORECASE)
 
 _SMS_ACQUIRED = re.compile(
-    r"^\[SMS:(?:Hero|Getatext)\]\s+acquired\s+country=(?P<country>[A-Za-z0-9]{1,5})\s+"
-    r"price=(?P<price>auto|\d{1,12}(?:\.\d{1,8})?)\s+"
-    r"action=(?P<action>[A-Za-z0-9_-]{1,32})\s+activation_id=(?P<activation>[^,\s]{1,256})",
+    r"^\[SMS:(?P<provider>Hero|Getatext|HeroFallback)\]\s+acquired\s+"
+    r"country=(?P<country>[A-Za-z0-9]{1,5})\s+"
+    r"(?:price=(?P<price>auto|\d{1,12}(?:\.\d{1,8})?)|max_price=(?P<max_price>auto|\d{1,12}(?:\.\d{1,8})?))\s+"
+    r"(?:action=(?P<action>[A-Za-z0-9_-]{1,32})\s+)?activation_id=(?P<activation>[^,\s]{1,256})",
     re.IGNORECASE,
 )
 _SMS_PHONE_ATTEMPT = re.compile(
@@ -157,7 +160,7 @@ _SMS_TIMEOUT = re.compile(
     re.IGNORECASE,
 )
 _SMS_CODE_RECEIVED = re.compile(
-    r"(?:第\s*\d+\s*轮收到验证码\s*[：:]\s*\d{4,8}\b|手机\s*OTP\s*收到)",
+    r"(?:第\s*\d+\s*轮收到验证码(?:\s*[：:]\s*\d{4,8}\b|\s+activation_id=)|手机\s*OTP\s*收到)",
     re.IGNORECASE,
 )
 _SMS_VALIDATE_FAILED = re.compile(r"^\[Codex\]\s+phone-otp/validate\s+失败\b", re.IGNORECASE)
@@ -371,6 +374,8 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
     by_activation: dict[str, dict[str, Any]] = {}
     active: dict[str, Any] | None = None
     cancel_errors = 0
+    acct_match = _ACCOUNT_LOG_NAME.match(Path(relative).name)
+    log_account_id = acct_match.group("account_id").lower() if acct_match else ""
 
     for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
         if len(line) > 65536:
@@ -386,7 +391,9 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
             if active is not None and str(active.get("status")) in _SMS_PENDING_STATUSES:
                 _set_sms_status(active, "replaced", timestamp)
             activation = matched.group("activation")[:256]
-            raw_price = matched.group("price").lower()
+            raw_provider = str(matched.group("provider") or "hero").strip().lower()
+            provider = "hero_fallback" if raw_provider == "herofallback" else raw_provider
+            raw_price = str(matched.group("price") or matched.group("max_price") or "auto").lower()
             price: Decimal | None = None
             if raw_price != "auto":
                 try:
@@ -395,10 +402,11 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
                         price = parsed_price
                 except InvalidOperation:
                     price = None
-            raw_action = matched.group("action").lower()
+            raw_action = str(matched.group("action") or "fallback").lower()
             action = {
                 "getnumber": "getNumber",
                 "getnumberv2": "getNumberV2",
+                "fallback": "HeroFallback",
             }.get(raw_action, "other")
             raw_country = str(matched.group("country") or "").strip()
             try:
@@ -410,6 +418,8 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
                 "id": hashlib.sha256(
                     f"sms:{relative}\0{activation}".encode("utf-8", errors="replace")
                 ).hexdigest()[:20],
+                "account_id": log_account_id,
+                "provider": provider,
                 "acquired_at": timestamp,
                 "completed_at": "",
                 "country_id": country_id,
@@ -1472,27 +1482,124 @@ class ArtifactStore:
         quoted_total = sum(priced, Decimal("0"))
         quoted_average = quoted_total / Decimal(len(priced)) if priced else Decimal("0")
         today_prefix = datetime.now().strftime("%Y-%m-%d")
+        charged_records = [
+            item
+            for item in records
+            if (item["code_received"] or item["verified"]) and item["_price_decimal"] is not None
+        ]
+        actual_cost = sum((item["_price_decimal"] for item in charged_records), Decimal("0"))
         today_verified_records = [
             item
             for item in records
             if item["verified"] and str(item.get("acquired_at") or "").startswith(today_prefix)
         ]
-        today_priced = [
+        today_charged_priced = [
             item["_price_decimal"]
-            for item in today_verified_records
-            if item["_price_decimal"] is not None
+            for item in charged_records
+            if str(item.get("acquired_at") or "").startswith(today_prefix)
         ]
-        today_cost = sum(today_priced, Decimal("0"))
+        today_cost = sum(today_charged_priced, Decimal("0"))
         verified_priced = [
             item["_price_decimal"]
             for item in records
             if item["verified"] and item["_price_decimal"] is not None
         ]
         cost_per_verified = (
-            sum(verified_priced, Decimal("0")) / Decimal(len(verified_priced))
-            if verified_priced
-            else quoted_average
+            actual_cost / Decimal(verified)
+            if verified > 0 and actual_cost > 0
+            else (
+                sum(verified_priced, Decimal("0")) / Decimal(len(verified_priced))
+                if verified_priced
+                else quoted_average
+            )
         )
+        try:
+            usd_cny_rate = float(os.getenv("USD_CNY_RATE", "7.25") or "7.25")
+        except ValueError:
+            usd_cny_rate = 7.25
+
+        # Per-provider & per-day & per-account cost aggregation
+        prov_rows: dict[str, dict[str, Any]] = {}
+        day_rows: dict[str, dict[str, Any]] = {}
+        acct_costs: dict[str, dict[str, Any]] = {}
+        for record in records:
+            prov = str(record.get("provider") or "hero").strip().lower()
+            p_row = prov_rows.setdefault(
+                prov,
+                {
+                    "provider": prov,
+                    "numbers_acquired": 0,
+                    "codes_received": 0,
+                    "verified": 0,
+                    "_actual_cost": Decimal("0"),
+                },
+            )
+            p_row["numbers_acquired"] += 1
+            p_row["codes_received"] += int(bool(record["code_received"]))
+            p_row["verified"] += int(bool(record["verified"]))
+            is_charged = bool(record["code_received"] or record["verified"])
+            if is_charged and record["_price_decimal"] is not None:
+                p_row["_actual_cost"] += record["_price_decimal"]
+
+            day_key = str(record.get("acquired_at") or "")[:10]
+            if len(day_key) == 10:
+                d_row = day_rows.setdefault(
+                    day_key,
+                    {
+                        "date": day_key,
+                        "numbers_acquired": 0,
+                        "codes_received": 0,
+                        "verified": 0,
+                        "_actual_cost": Decimal("0"),
+                    },
+                )
+                d_row["numbers_acquired"] += 1
+                d_row["codes_received"] += int(bool(record["code_received"]))
+                d_row["verified"] += int(bool(record["verified"]))
+                if is_charged and record["_price_decimal"] is not None:
+                    d_row["_actual_cost"] += record["_price_decimal"]
+
+            aid = str(record.get("account_id") or "").strip().lower()
+            if aid:
+                a_row = acct_costs.setdefault(
+                    aid,
+                    {"attempts": 0, "verified": 0, "_cost": Decimal("0"), "provider": prov},
+                )
+                a_row["attempts"] += 1
+                a_row["verified"] += int(bool(record["verified"]))
+                if is_charged and record["_price_decimal"] is not None:
+                    a_row["_cost"] += record["_price_decimal"]
+                    a_row["provider"] = prov
+
+        providers_list: list[dict[str, Any]] = []
+        for p_row in prov_rows.values():
+            p_cost = p_row.pop("_actual_cost")
+            p_ver = int(p_row["verified"])
+            p_row["success_rate"] = _success_rate(p_ver, int(p_row["numbers_acquired"]))
+            p_row["actual_cost"] = _decimal_text(p_cost)
+            p_row["cost_per_verified"] = _decimal_text(p_cost / Decimal(p_ver)) if p_ver > 0 else "0"
+            providers_list.append(p_row)
+        providers_list.sort(key=lambda x: -int(x["numbers_acquired"]))
+
+        daily_list: list[dict[str, Any]] = []
+        for d_row in day_rows.values():
+            d_cost = d_row.pop("_actual_cost")
+            d_ver = int(d_row["verified"])
+            d_row["actual_cost"] = _decimal_text(d_cost)
+            d_row["cost_per_verified"] = _decimal_text(d_cost / Decimal(d_ver)) if d_ver > 0 else "0"
+            daily_list.append(d_row)
+        daily_list.sort(key=lambda x: x["date"], reverse=True)
+        daily_list = daily_list[:14]
+
+        self._last_account_costs = {
+            aid: {
+                "sms_attempts": int(v["attempts"]),
+                "sms_verified": int(v["verified"]),
+                "sms_cost_usd": float(v["_cost"]),
+                "sms_provider": str(v["provider"]),
+            }
+            for aid, v in acct_costs.items()
+        }
 
         country_rows: dict[int, dict[str, Any]] = {}
         for record in records:
@@ -1542,6 +1649,7 @@ class ArtifactStore:
         public_records = [
             {
                 "id": item["id"],
+                "provider": item.get("provider", "hero"),
                 "acquired_at": item["acquired_at"],
                 "completed_at": item["completed_at"],
                 "country_id": item["country_id"],
@@ -1575,11 +1683,15 @@ class ArtifactStore:
                 "priced_numbers": len(priced),
                 "quoted_total": _decimal_text(quoted_total),
                 "quoted_average": _decimal_text(quoted_average),
+                "actual_cost": _decimal_text(actual_cost),
                 "today_cost": _decimal_text(today_cost),
                 "today_verified": len(today_verified_records),
                 "cost_per_verified": _decimal_text(cost_per_verified),
+                "usd_cny_rate": usd_cny_rate,
                 "cancel_errors": cancel_errors,
             },
+            "providers": providers_list,
+            "daily": daily_list,
             "countries": countries,
             "records": public_records,
             "records_total": acquired,
@@ -1590,9 +1702,21 @@ class ArtifactStore:
                 "success_rate": "验证成功号码数 / 取号数",
                 "failed": "已进入风控拒绝、号码已使用、限流、收码超时或验证码被拒等明确失败终态",
                 "pending": "尚未进入验证成功或明确失败终态",
-                "price": "Hero SMS 取号时的报价，不代表最终实际扣费",
+                "price": "实际扣费按已收到验证码的号码计算（未收码取消自动退费）",
             },
         }
+
+    def sms_cost_cache(self, ttl_seconds: float = 30.0) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Return cached (summary, by_account_costs) for fast /api/status and /api/accounts rendering."""
+        now = time.monotonic()
+        cached = getattr(self, "_cost_cache_entry", None)
+        if cached is not None and (now - float(cached[0])) < ttl_seconds:
+            return cached[1], cached[2]
+        stats = self.sms_statistics()
+        summary = dict(stats.get("summary") or {})
+        by_acct = dict(getattr(self, "_last_account_costs", None) or {})
+        self._cost_cache_entry = (now, summary, by_acct)
+        return summary, by_acct
 
     def exportable_credential_files(self) -> list[tuple[Path, str]]:
         metadata_by_name = {item["name"]: item for item in self.list_credentials()}

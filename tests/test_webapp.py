@@ -1862,3 +1862,65 @@ def test_sms_config_rejects_non_hero_provider(workspace_path: Path):
     )
     assert response.status_code == 400
     assert "Hero SMS" in response.get_json()["error"]
+
+
+def test_integration_status_batch_and_codex_manager_append(workspace_path: Path):
+    client, mailbox, _ = _client(workspace_path)
+    mailbox.import_text(
+        "password_totp",
+        "a1@example.com----pw1----JBSWY3DPEHPK3PXP\na2@example.com----pw2----JBSWY3DPEHPK3PXP",
+    )
+    mailbox.update_codex(
+        "a1@example.com",
+        status="success",
+        phone_verified=True,
+        phone_number="+15551234567",
+    )
+
+    resp = client.post(
+        "/api/v1/integration/accounts/status-batch",
+        json={"emails": ["a1@example.com", "a2@example.com", "missing@example.com"]},
+    )
+    assert resp.status_code == 200
+    accounts = resp.get_json()["accounts"]
+    assert accounts["a1@example.com"]["phone_verified"] is True
+    assert accounts["a1@example.com"]["phone_number"] == "+15551234567"
+    assert accounts["a2@example.com"]["state"] == "idle"
+    assert "missing@example.com" not in accounts
+
+    # Verify CodexJobManager.start_batch(append=True) / submit_or_append attaches to active pipeline
+    from src.codex_service import CodexJobManager
+    from src.settings import Settings
+
+    mgr = CodexJobManager(
+        Settings(
+            project_root=workspace_path,
+            data_dir=workspace_path / "data",
+            log_dir=workspace_path / "logs",
+            browser_executable=None,
+            browser_timeout_seconds=60,
+            host="127.0.0.1",
+            port=5015,
+        ),
+        mailbox,
+    )
+    mgr.availability = lambda *, reauth=False: {"available": True, "reason": ""}
+    mgr._ensure_workers = lambda count: None
+    mgr._launch_pipeline_thread = lambda pid, mb_map: None
+
+    p1 = mgr.start_batch(["a1@example.com"], concurrency=2, retry_limit=1)
+    assert p1["total"] == 1
+    p2 = mgr.submit_or_append("a2@example.com", concurrency=2, retry_limit=1)
+    assert p2["id"] == p1["id"]
+    assert p2["total"] == 2
+    assert p2["appended"] == 1
+    assert len(mgr._pipeline_mailboxes[p1["id"]]) == 2
+
+    # 403 circuit-break / SMS timeout failures are retryable with proxy rotation
+    code, retryable, _ = mgr._failure_info(
+        "当前 BrowserSession 已熔断冷却（剩余 880s）：HTTP 403 from https://auth.openai.com/api/accounts/phone-otp/validate"
+    )
+    assert retryable is True and code == "transient_challenge_or_sms"
+    code2, retryable2, _ = mgr._failure_info("等待短信验证码超时")
+    assert retryable2 is True and code2 == "transient_challenge_or_sms"
+

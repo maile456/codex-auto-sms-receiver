@@ -892,9 +892,15 @@ class HeroSmsPatch:
 def install_hero_sms_patch(sms_provider: ModuleType | Any) -> HeroSmsPatch:
     """Install the temporary Hero-only adapter over the upstream lifecycle."""
 
-    provider = str(sms_provider._provider() or "").strip().lower()
+    env_provider = str(os.getenv("SMS_PROVIDER", "") or "").strip().lower()
+    provider = env_provider or str(sms_provider._provider() or "").strip().lower()
     if provider != "hero":
         raise RuntimeError("Hero SMS is the only supported SMS provider")
+    if hasattr(sms_provider, "SMS_PROVIDER"):
+        try:
+            setattr(sms_provider, "SMS_PROVIDER", "hero")
+        except Exception:
+            pass
 
     adapter = HeroSmsAdapter(
         os.getenv("HERO_SMS_API_KEY", ""),

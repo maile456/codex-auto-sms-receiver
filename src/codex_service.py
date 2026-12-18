@@ -106,6 +106,7 @@ class CodexJobManager:
         self._workers: list[Any] = []
         self._active_dispatches: dict[str, dict[str, Any]] = {}
         self._pipeline_threads: dict[str, threading.Thread] = {}
+        self._pipeline_mailboxes: dict[str, dict[str, dict[str, Any]]] = {}
         self._success_callback: Callable[[str, str | None], None] | None = None
         from .proxy_health import ProxyHealthRouter
 
@@ -428,12 +429,65 @@ class CodexJobManager:
             for item in self._pipelines.values()
         )
 
-    def start(self, email: str) -> dict:
-        pipeline = self.start_batch([email], concurrency=1, retry_limit=0)
+    def _active_pipeline_locked(self, *, mode: str | None = None) -> dict[str, Any] | None:
+        for item in self._pipelines.values():
+            if str(item.get("status") or "") not in self._ACTIVE_PIPELINES:
+                continue
+            if mode and str(item.get("mode") or "") != mode:
+                continue
+            return item
+        return None
+
+    def start(self, email: str, *, append: bool = False) -> dict:
+        pipeline = self.start_batch([email], concurrency=1, retry_limit=0, append=append)
         pipeline_id = str(pipeline["id"])
+        target = str(email or "").strip().casefold()
         with self._lock:
-            job = next(item for item in self._jobs.values() if item.get("pipeline_id") == pipeline_id)
+            candidates = [
+                item
+                for item in self._jobs.values()
+                if item.get("pipeline_id") == pipeline_id
+                and str(item.get("email") or "").strip().casefold() == target
+            ]
+            job = max(candidates, key=lambda item: str(item.get("created_at") or ""))
             return self._public_job(job)
+
+    def submit_or_append(
+        self,
+        email: str,
+        *,
+        concurrency: int | None = None,
+        retry_limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Start or append an account to the active login_and_verify pipeline."""
+        max_c = self._max_concurrency()
+        if concurrency is None:
+            raw_c = _project_env(self.settings.project_root, "CODEX_INTEGRATION_CONCURRENCY", "3")
+            try:
+                eff_conc = int(raw_c)
+            except (TypeError, ValueError):
+                eff_conc = 3
+        else:
+            eff_conc = int(concurrency)
+        eff_conc = max(1, min(max_c, eff_conc))
+
+        if retry_limit is None:
+            raw_r = _project_env(self.settings.project_root, "CODEX_INTEGRATION_RETRY_LIMIT", "2")
+            try:
+                eff_retry = int(raw_r)
+            except (TypeError, ValueError):
+                eff_retry = 2
+        else:
+            eff_retry = int(retry_limit)
+        eff_retry = max(0, min(self._MAX_RETRY_LIMIT, eff_retry))
+
+        return self.start_batch(
+            [email],
+            concurrency=eff_conc,
+            retry_limit=eff_retry,
+            retry_backoff_seconds=30,
+            append=True,
+        )
 
     def start_batch(
         self,
@@ -443,6 +497,7 @@ class CodexJobManager:
         retry_limit: int = 0,
         retry_backoff_seconds: int = 30,
         reauth: bool = False,
+        append: bool = False,
     ) -> dict[str, Any]:
         try:
             concurrency = int(concurrency)
@@ -471,6 +526,7 @@ class CodexJobManager:
         if len(normalized) > self._MAX_BATCH_SIZE:
             raise ValueError(f"单批最多处理 {self._MAX_BATCH_SIZE} 个账号")
         reauth = bool(reauth)
+        expected_mode = "credential_reauth" if reauth else "login_and_verify"
         availability = self.availability(reauth=True) if reauth else self.availability()
         if not availability["available"]:
             raise RuntimeError(availability["reason"])
@@ -485,41 +541,86 @@ class CodexJobManager:
             mailboxes.append(mailbox)
 
         self._ensure_workers(concurrency)
-        pipeline_id = uuid.uuid4().hex
         created_at = _now()
-        job_mailboxes: dict[str, dict[str, Any]] = {}
+
+        def _build_job(pipeline_id: str, mailbox: dict[str, Any], max_attempts: int) -> dict[str, Any]:
+            job_id = uuid.uuid4().hex
+            return {
+                "id": job_id,
+                "pipeline_id": pipeline_id,
+                "account_id": mailbox.get("id"),
+                "email": mailbox.get("email"),
+                "source": mailbox.get("source"),
+                "status": "queued",
+                "stage": "等待执行",
+                "message": "已加入流水线",
+                "attempt": 0,
+                "max_attempts": max_attempts,
+                "failure_code": "",
+                "retryable": False,
+                "next_retry_at": None,
+                "stop_requested": False,
+                "created_at": created_at,
+                "started_at": None,
+                "finished_at": None,
+                "log_path": None,
+                "log_paths": [],
+                "credential_path": None,
+                "phone_verified": False,
+                "reauth": reauth,
+            }
+
         with self._lock:
-            if self._has_active_pipeline_locked():
-                raise RuntimeError("已有流水线正在运行")
+            active_pipeline = self._active_pipeline_locked()
+            if active_pipeline is not None:
+                if not append:
+                    raise RuntimeError("已有流水线正在运行")
+                if active_pipeline.get("stop_requested") or str(active_pipeline.get("status") or "") == "stopping":
+                    raise RuntimeError("当前流水线正在停止，请等待完全停止后再追加")
+                if str(active_pipeline.get("mode") or "") != expected_mode:
+                    raise RuntimeError("当前正在运行不同模式的流水线，无法混入队列")
+                pid = str(active_pipeline["id"])
+                active_emails = {
+                    str(self._jobs[jid].get("email") or "").strip().casefold()
+                    for jid in (active_pipeline.get("job_ids") or [])
+                    if jid in self._jobs
+                    and str(self._jobs[jid].get("status") or "") in self._ACTIVE_JOBS
+                }
+                to_add = [
+                    mb for mb in mailboxes
+                    if str(mb.get("email") or "").strip().casefold() not in active_emails
+                ]
+                if not to_add:
+                    public = self._pipeline_public_locked(active_pipeline)
+                    public["appended"] = 0
+                    return public
+                max_attempts = 1 + max(int(active_pipeline.get("retry_limit") or 0), retry_limit)
+                mb_map = self._pipeline_mailboxes.setdefault(pid, {})
+                added_ids: list[str] = []
+                for mb in to_add:
+                    job = _build_job(pid, mb, max_attempts)
+                    jid = job["id"]
+                    self._jobs[jid] = job
+                    mb_map[jid] = mb
+                    active_pipeline.setdefault("job_ids", []).append(jid)
+                    added_ids.append(jid)
+                if concurrency > int(active_pipeline.get("concurrency") or 1):
+                    active_pipeline["concurrency"] = concurrency
+                self._persist_locked()
+                public = self._pipeline_public_locked(active_pipeline)
+                public["appended"] = len(added_ids)
+                return public
+
+            pipeline_id = uuid.uuid4().hex
+            job_mailboxes: dict[str, dict[str, Any]] = {}
             job_ids: list[str] = []
             for mailbox in mailboxes:
-                job_id = uuid.uuid4().hex
+                job = _build_job(pipeline_id, mailbox, 1 + retry_limit)
+                job_id = job["id"]
                 job_ids.append(job_id)
                 job_mailboxes[job_id] = mailbox
-                self._jobs[job_id] = {
-                    "id": job_id,
-                    "pipeline_id": pipeline_id,
-                    "account_id": mailbox.get("id"),
-                    "email": mailbox.get("email"),
-                    "source": mailbox.get("source"),
-                    "status": "queued",
-                    "stage": "等待执行",
-                    "message": "已加入流水线",
-                    "attempt": 0,
-                    "max_attempts": 1 + retry_limit,
-                    "failure_code": "",
-                    "retryable": False,
-                    "next_retry_at": None,
-                    "stop_requested": False,
-                    "created_at": created_at,
-                    "started_at": None,
-                    "finished_at": None,
-                    "log_path": None,
-                    "log_paths": [],
-                    "credential_path": None,
-                    "phone_verified": False,
-                    "reauth": reauth,
-                }
+                self._jobs[job_id] = job
+            self._pipeline_mailboxes[pipeline_id] = job_mailboxes
             self._pipelines[pipeline_id] = {
                 "id": pipeline_id,
                 "status": "queued",
@@ -527,7 +628,7 @@ class CodexJobManager:
                 "retry_limit": retry_limit,
                 "retry_backoff_seconds": retry_backoff_seconds,
                 "attempt_timeout_seconds": self._attempt_timeout_seconds(),
-                "mode": "credential_reauth" if reauth else "login_and_verify",
+                "mode": expected_mode,
                 "pause_requested": False,
                 "stop_requested": False,
                 "created_at": created_at,
@@ -725,6 +826,24 @@ class CodexJobManager:
             return "phone_number_in_use", False, 0
         if "邮箱" in text and any(value in text for value in ("凭证", "refresh", "未就绪")):
             return "mailbox_unavailable", False, 0
+        if any(
+            value in text
+            for value in (
+                "熔断冷却",
+                "http 403",
+                "status=403",
+                "cloudflare",
+                "challenge",
+                "forbidden",
+                "no_numbers",
+                "未能获取",
+                "等待短信",
+                "手机 otp",
+                "短信验证码",
+                "接码超时",
+            )
+        ):
+            return "transient_challenge_or_sms", True, 15
         return "task_failed", False, 0
 
     @staticmethod

@@ -316,6 +316,7 @@ def create_app(
             "phone_verified": bool(account.get("phone_verified") or phone_number),
             "phone_number": phone_number,
             "phone_verified_at": phone_verified_at,
+            "subscription_plan_type": str(account.get("subscription_plan_type") or "").strip().lower(),
             "updated_at": str(
                 (recent or {}).get("updated_at") or account.get("updated_at") or ""
             ),
@@ -666,6 +667,7 @@ def create_app(
             if str(job.get("status") or "").lower()
             in {"queued", "running", "retry_wait", "stopping"}
         ]
+        sms_cost_summary, _ = artifact_store.sms_cost_cache()
         resp = jsonify(
             {
                 "ok": True,
@@ -676,6 +678,7 @@ def create_app(
                 "pipeline": payload["pipeline"],
                 "cooldown_retries": payload["cooldown_retries"],
                 "active_jobs": active_jobs,
+                "sms_cost": sms_cost_summary,
             }
         )
         resp.headers["ETag"] = etag
@@ -741,6 +744,15 @@ def create_app(
             page = 1
             size = total
             page_items = filtered
+        sms_cost_summary, by_acct_cost = artifact_store.sms_cost_cache()
+        enriched_items = []
+        for it in page_items:
+            aid_k = str(it.get("id") or "").strip().lower()
+            c_info = by_acct_cost.get(aid_k)
+            if c_info:
+                enriched_items.append({**it, **c_info})
+            else:
+                enriched_items.append(it)
         return jsonify(
             {
                 "ok": True,
@@ -750,8 +762,9 @@ def create_app(
                 "total": total,
                 "total_pages": total_pages,
                 "counts": counts,
-                "items": page_items,
-                "accounts": page_items,
+                "sms_cost": sms_cost_summary,
+                "items": enriched_items,
+                "accounts": enriched_items,
             }
         )
 
@@ -803,7 +816,8 @@ def create_app(
         status = _integration_account_status(email)
         if status is None:
             return jsonify({"ok": False, "error": "account_not_found"}), 404
-        if status["credential_ready"] or status["state"] in {
+        force = bool(data.get("force", False))
+        if (status["credential_ready"] and not force) or status["state"] in {
             "queued",
             "running",
             "retry_wait",
@@ -811,13 +825,23 @@ def create_app(
         }:
             return jsonify({"ok": True, "started": False, "account": status})
         try:
-            codex_manager.start(status["email"])
+            submitter = getattr(codex_manager, "submit_or_append", None)
+            if callable(submitter):
+                kwargs: dict[str, int] = {}
+                if data.get("concurrency") is not None:
+                    kwargs["concurrency"] = int(data["concurrency"])
+                if data.get("retry_limit") is not None:
+                    kwargs["retry_limit"] = int(data["retry_limit"])
+                submitter(status["email"], **kwargs)
+            else:
+                codex_manager.start(status["email"])
         except Exception as exc:
             return jsonify(
                 {
                     "ok": False,
                     "error": "job_start_failed",
                     "error_type": type(exc).__name__,
+                    "message": str(exc),
                 }
             ), 409
         return jsonify(
@@ -837,6 +861,22 @@ def create_app(
         if status is None:
             return jsonify({"ok": False, "error": "account_not_found"}), 404
         return jsonify({"ok": True, "account": status})
+
+    @app.post("/api/v1/integration/accounts/status-batch")
+    def integration_account_status_batch():
+        data = request.get_json(silent=True) or {}
+        raw_emails = data.get("emails") if isinstance(data, dict) else None
+        if not isinstance(raw_emails, list) or len(raw_emails) > 500:
+            return jsonify({"ok": False, "error": "invalid_emails"}), 400
+        accounts: dict[str, dict | None] = {}
+        for item in raw_emails:
+            email = str(item or "").strip()
+            if not email or "@" not in email:
+                continue
+            status = _integration_account_status(email)
+            if status is not None:
+                accounts[email.casefold()] = status
+        return jsonify({"ok": True, "accounts": accounts})
 
     @app.post("/api/accounts/<account_id>/material/reveal")
     def reveal_account_material(account_id: str):
@@ -2692,11 +2732,13 @@ def create_app(
         if not callable(starter):
             return jsonify({"ok": False, "error": "当前任务管理器不支持流水线"}), 501
         try:
+            extra = {"append": True} if bool(data.get("append", False)) else {}
             pipeline = starter(
                 emails,
                 concurrency=data.get("concurrency", 1),
                 retry_limit=data.get("retry_limit", 0),
                 retry_backoff_seconds=data.get("retry_backoff_seconds", 30),
+                **extra,
             )
         except Exception as exc:
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 400
