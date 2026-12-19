@@ -4,25 +4,44 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>管理员登录 · Codex Auto SMS Receiver</title>
+  <script>(function(){try{document.documentElement.dataset.theme=localStorage.getItem('codex_theme')==='light'?'light':'dark'}catch(_e){document.documentElement.dataset.theme='dark'}})()</script>
   <style>
     *{box-sizing:border-box}
     body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:radial-gradient(circle at top,#0f2933 0%,#0b1220 55%,#070b14 100%);color:#e2e8f0}
-    .card{width:100%;max-width:400px;padding:32px 28px;border-radius:16px;background:rgba(15,23,42,.88);border:1px solid rgba(148,163,184,.18);box-shadow:0 20px 50px rgba(0,0,0,.45);backdrop-filter:blur(12px)}
-    .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;color:#5eead4;background:rgba(20,184,166,.12);border:1px solid rgba(20,184,166,.3);margin-bottom:14px}
+    .card{position:relative;width:100%;max-width:400px;padding:32px 28px;border-radius:16px;background:rgba(15,23,42,.88);border:1px solid rgba(148,163,184,.18);box-shadow:0 20px 50px rgba(0,0,0,.45);backdrop-filter:blur(12px)}
+    .top-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+    .badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;color:#5eead4;background:rgba(20,184,166,.12);border:1px solid rgba(20,184,166,.3)}
+    .theme-btn{width:auto;margin:0;padding:4px 10px;border-radius:999px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.6);color:#cbd5e1;font-size:12px;font-weight:600;cursor:pointer}
+    .theme-btn:hover{border-color:#5eead4;color:#fff;filter:none}
     h1{margin:0 0 6px;font-size:22px;font-weight:700;color:#f8fafc}
     p.sub{margin:0 0 22px;font-size:13px;color:#94a3b8;line-height:1.5}
     label{display:block;font-size:13px;font-weight:600;color:#cbd5e1;margin-bottom:8px}
     input[type="password"]{width:100%;padding:11px 14px;border-radius:10px;border:1px solid rgba(148,163,184,.28);background:#0f172a;color:#f8fafc;font-size:15px;outline:none;transition:border-color .15s,box-shadow .15s}
     input[type="password"]:focus{border-color:#14b8a6;box-shadow:0 0 0 3px rgba(20,184,166,.2)}
     .err{margin:12px 0 0;padding:9px 12px;border-radius:8px;font-size:13px;color:#fecaca;background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.35)}
-    button{width:100%;margin-top:18px;padding:11px 16px;border:0;border-radius:10px;background:linear-gradient(135deg,#0f766e,#14b8a6);color:#fff;font-size:15px;font-weight:600;cursor:pointer;transition:transform .12s,filter .15s}
-    button:hover{filter:brightness(1.08)}
-    button:active{transform:translateY(1px)}
+    button[type="submit"]{width:100%;margin-top:18px;padding:11px 16px;border:0;border-radius:10px;background:linear-gradient(135deg,#0f766e,#14b8a6);color:#fff;font-size:15px;font-weight:600;cursor:pointer;transition:transform .12s,filter .15s}
+    button[type="submit"]:hover{filter:brightness(1.08)}
+    button[type="submit"]:active{transform:translateY(1px)}
+    html[data-theme="light"] body{background:radial-gradient(circle at top,#fbf6ee 0%,#f4ece0 55%,#ece1d1 100%);color:#2f2419}
+    html[data-theme="light"] .card{background:#fffdf9;border-color:#e5d9c8;box-shadow:0 18px 46px rgba(102,74,42,.12)}
+    html[data-theme="light"] .badge{color:#1e603d;background:#e6f3ea;border-color:#b2d9bf}
+    html[data-theme="light"] .theme-btn{border-color:#dccab2;background:#f6efe4;color:#4b3a29}
+    html[data-theme="light"] .theme-btn:hover{border-color:#c86a2b;color:#2f2419}
+    html[data-theme="light"] h1{color:#2f2419}
+    html[data-theme="light"] p.sub{color:#83705c}
+    html[data-theme="light"] label{color:#5a4938}
+    html[data-theme="light"] input[type="password"]{border-color:#ddd0bd;background:#fffcf7;color:#2f2419}
+    html[data-theme="light"] input[type="password"]:focus{border-color:#c86a2b;box-shadow:0 0 0 3px rgba(200,106,43,.16)}
+    html[data-theme="light"] .err{color:#9e2a35;background:#fcecee;border-color:#ebb8bc}
+    html[data-theme="light"] button[type="submit"]{background:linear-gradient(135deg,#d17434,#bc5f22);color:#fffaf3}
   </style>
 </head>
 <body>
   <form class="card" method="post" action="/login">
-    <div class="badge">管理员鉴权已启用</div>
+    <div class="top-row">
+      <div class="badge">管理员鉴权已启用</div>
+      <button type="button" class="theme-btn" id="loginThemeBtn">☀️ 暖白模式</button>
+    </div>
     <h1>Codex Auto SMS Receiver</h1>
     <p class="sub">请输入管理员密码以访问接码工作台与凭证管理。</p>
     <input type="hidden" name="next" value="{{ next_url }}">
@@ -31,5 +50,6 @@
     {% if error %}<div class="err" role="alert">{{ error }}</div>{% endif %}
     <button type="submit">登录控制台</button>
   </form>
+  <script>(function(){var b=document.getElementById('loginThemeBtn');function s(m,sv){document.documentElement.dataset.theme=m;b.textContent=m==='light'?'🌙 黑夜模式':'☀️ 暖白模式';if(sv){try{localStorage.setItem('codex_theme',m)}catch(_e){}}}s(document.documentElement.dataset.theme==='light'?'light':'dark',false);b.onclick=function(){s(document.documentElement.dataset.theme==='light'?'dark':'light',true)}})()</script>
 </body>
 </html>
