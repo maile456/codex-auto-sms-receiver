@@ -684,3 +684,119 @@ def test_public_job_ignores_deleted_or_outside_log_paths(tmp_path: Path):
     )
     assert public["has_log"] is False
     assert public["log_count"] == 0
+
+
+def test_worker_startup_timeout_defaults_to_60_and_is_configurable(
+    monkeypatch, tmp_path: Path
+):
+    mailbox_store, _ = _mailboxes(tmp_path, count=1)
+    monkeypatch.delenv("CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", raising=False)
+    manager = CodexJobManager(_settings(tmp_path), mailbox_store)
+
+    assert manager.runtime_config()["pipeline_worker_startup_timeout_seconds"] == 60
+    monkeypatch.setenv("CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", "90")
+    assert manager.runtime_config()["pipeline_worker_startup_timeout_seconds"] == 90
+    monkeypatch.setenv("CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", "5")
+    assert manager.runtime_config()["pipeline_worker_startup_timeout_seconds"] == 15
+    monkeypatch.setenv("CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", "999")
+    assert manager.runtime_config()["pipeline_worker_startup_timeout_seconds"] == 300
+
+
+def test_isolated_worker_logs_and_sends_started_before_upstream_imports(
+    monkeypatch, tmp_path: Path
+):
+    import src.codex_worker as codex_worker
+
+    events: list[str] = []
+
+    def fake_run_codex_only(settings, mailbox, *, reauth=False):
+        events.append("run_codex_only")
+        raise RuntimeError("boom during upstream import")
+
+    monkeypatch.setattr(codex_worker, "run_codex_only", fake_run_codex_only)
+    task_queue: queue.Queue = queue.Queue()
+    result_queue: queue.Queue = queue.Queue()
+    log_path = tmp_path / "logs" / "worker-startup.log"
+    task_queue.put(
+        {
+            "dispatch_id": "d1",
+            "job_id": "j1",
+            "attempt": 1,
+            "mailbox": {"email": "user@example.com", "source": "generic_api"},
+            "log_path": str(log_path),
+        }
+    )
+    task_queue.put(None)
+
+    worker_main(_settings(tmp_path), task_queue, result_queue)
+
+    messages = []
+    while not result_queue.empty():
+        messages.append(result_queue.get_nowait())
+    assert events == ["run_codex_only"]
+    assert messages[0]["kind"] == "started"
+    assert messages[1]["error_type"] == "RuntimeError"
+    assert "boom during upstream import" in messages[1]["error"]
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Pipeline worker start:" in log_text
+    assert "boom during upstream import" in log_text
+
+
+def test_startup_stall_only_terminates_idle_workers(tmp_path: Path):
+    mailbox_store, emails = _mailboxes(tmp_path, count=2)
+    manager = CodexJobManager(_settings(tmp_path), mailbox_store)
+    manager.availability = lambda: {"available": True, "reason": ""}
+    manager._worker_startup_timeout_seconds = lambda: 1
+
+    class _FakeWorker:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def is_alive(self) -> bool:
+            return True
+
+    terminated: list[int] = []
+    manager._workers = [_FakeWorker(101), _FakeWorker(202)]
+    manager._terminate_worker = lambda pid: terminated.append(int(pid)) or True
+
+    task_queue: queue.Queue = queue.Queue()
+    result_queue: queue.Queue = queue.Queue()
+    manager._task_queue = task_queue
+    manager._result_queue = result_queue
+    manager._ensure_workers = lambda _count: None
+
+    pipeline = manager.start_batch(emails, concurrency=2, retry_limit=0)
+    _wait_for(lambda: task_queue.qsize() == 2)
+    first = task_queue.get_nowait()
+    # First task acknowledges startup on PID 101; second task stays unacknowledged.
+    result_queue.put(
+        {
+            "kind": "started",
+            "dispatch_id": first["dispatch_id"],
+            "job_id": first["job_id"],
+            "attempt": first["attempt"],
+            "worker_pid": 101,
+        }
+    )
+
+    _wait_for(lambda: 202 in terminated, timeout=4)
+    assert 101 not in terminated
+
+    result_queue.put(
+        {
+            "dispatch_id": first["dispatch_id"],
+            "job_id": first["job_id"],
+            "attempt": first["attempt"],
+            "result": {"ok": True, "status": "success", "message": "done"},
+        }
+    )
+    finished = _wait_for(
+        lambda: (
+            value
+            if not (value := manager.pipeline_overview(pipeline["id"]))["active"]
+            else None
+        ),
+        timeout=4,
+    )
+    assert finished["counts"]["success"] == 1
+    assert finished["counts"]["failed"] == 1

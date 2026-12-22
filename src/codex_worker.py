@@ -105,14 +105,6 @@ def worker_main(settings, task_queue, result_queue) -> None:
     # access tokens may live in the URL path, so never persist these records.
     for logger_name in _SENSITIVE_TRANSPORT_LOGGERS:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
-    # Pre-warm upstream imports once when the reusable worker process boots
-    # so the first task starts executing with zero cold-import delay.
-    try:
-        from .upstream_bridge import _ensure_upstream_imports
-
-        _ensure_upstream_imports(settings)
-    except Exception:
-        pass
     while True:
         task = task_queue.get()
         if task is None:

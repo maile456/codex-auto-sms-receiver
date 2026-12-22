@@ -90,6 +90,7 @@ class CodexJobManager:
     _MAX_RETRY_LIMIT = 3
     _MAX_BATCH_SIZE = 200
     _DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 600
+    _DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS = 60
 
     def __init__(self, settings: Settings, mailbox_store: MailboxStore):
         self.settings = settings
@@ -162,7 +163,20 @@ class CodexJobManager:
             "pipeline_max_concurrency": self._max_concurrency(),
             "pipeline_max_retries": self._MAX_RETRY_LIMIT,
             "pipeline_attempt_timeout_seconds": self._attempt_timeout_seconds(),
+            "pipeline_worker_startup_timeout_seconds": self._worker_startup_timeout_seconds(),
         }
+
+    def _worker_startup_timeout_seconds(self) -> int:
+        """Return how long to wait for a dispatched worker's 'started' handshake."""
+
+        raw = os.getenv("CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", "") or _project_env(
+            self.settings.project_root, "CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", ""
+        )
+        try:
+            value = int(raw or self._DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS)
+        except (TypeError, ValueError):
+            value = self._DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS
+        return max(15, min(300, value))
 
     def _attempt_timeout_seconds(self) -> int:
         """Return the hard deadline for one dispatched worker attempt."""
@@ -1208,6 +1222,7 @@ class CodexJobManager:
 
         while True:
             timed_out_worker_pids: list[int] = []
+            needs_worker_replenish = False
             desired_workers = 1
             pipeline_finished = False
             with self._lock:
@@ -1220,6 +1235,7 @@ class CodexJobManager:
                 timeout_seconds = int(
                     pipeline.get("attempt_timeout_seconds") or self._attempt_timeout_seconds()
                 )
+                startup_timeout_seconds = self._worker_startup_timeout_seconds()
                 if pipeline.get("stop_requested"):
                     for job_id in job_ids:
                         job = self._jobs.get(job_id)
@@ -1239,6 +1255,8 @@ class CodexJobManager:
                             changed = True
 
                 now_ts = time.time()
+                if any(not worker.is_alive() for worker in self._workers):
+                    needs_worker_replenish = True
                 for dispatch_id, active in list(inflight.items()):
                     active_job = self._jobs.get(str(active.get("job_id") or ""))
                     if active_job is not None and str(active_job.get("status") or "") == "running":
@@ -1246,10 +1264,15 @@ class CodexJobManager:
                     inflight.pop(dispatch_id, None)
                     self._active_dispatches.pop(dispatch_id, None)
                     changed = True
+                busy_worker_pids = {
+                    int(item.get("worker_pid") or 0)
+                    for item in inflight.values()
+                    if int(item.get("worker_pid") or 0)
+                }
                 for dispatch_id, active in list(inflight.items()):
                     elapsed = now_ts - float(active.get("started_ts") or now_ts)
                     worker_pid = int(active.get("worker_pid") or 0)
-                    startup_stalled = (not worker_pid) and elapsed >= 25
+                    startup_stalled = (not worker_pid) and elapsed >= startup_timeout_seconds
                     if not startup_stalled and elapsed < timeout_seconds:
                         continue
                     inflight.pop(dispatch_id, None)
@@ -1258,13 +1281,21 @@ class CodexJobManager:
                     if worker_pid:
                         timed_out_worker_pids.append(worker_pid)
                     elif startup_stalled:
-                        timed_out_worker_pids.extend(
-                            int(getattr(w, "pid", 0) or 0) for w in self._workers
+                        idle_pids = [
+                            int(getattr(w, "pid", 0) or 0)
+                            for w in self._workers
+                            if int(getattr(w, "pid", 0) or 0) not in busy_worker_pids
+                        ]
+                        target_pids = (
+                            idle_pids
+                            if idle_pids
+                            else [int(getattr(w, "pid", 0) or 0) for w in self._workers]
                         )
+                        timed_out_worker_pids.extend(pid for pid in target_pids if pid)
                     if job is None or str(job.get("status") or "") != "running":
                         continue
                     timeout_msg = (
-                        "任务执行超时：Worker 启动 25 秒内未响应，已自动重建进程重试"
+                        f"任务执行超时：Worker 启动 {startup_timeout_seconds} 秒内未响应，已自动重建进程重试"
                         if startup_stalled
                         else (
                             f"任务执行超时：单次执行超过 {timeout_seconds} 秒，"
@@ -1357,6 +1388,8 @@ class CodexJobManager:
             if timed_out_worker_pids:
                 for worker_pid in set(timed_out_worker_pids):
                     self._terminate_worker(worker_pid)
+                self._ensure_workers(desired_workers)
+            elif needs_worker_replenish and not pipeline_finished:
                 self._ensure_workers(desired_workers)
             if pipeline_finished:
                 return
